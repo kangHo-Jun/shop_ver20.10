@@ -4,6 +4,12 @@ V10 Console Server
 """
 import os
 import sys
+from operating_schedule import is_operating_time
+
+if __name__ == "__main__" and not is_operating_time():
+    print("Outside operating hours (daily 06:00-17:00); server start skipped")
+    sys.exit(0)
+
 import time
 import signal
 import socket
@@ -1100,7 +1106,7 @@ if __name__ == "__main__":
         logger.error("[Startup] Google Sheets connection failed: %s", e)
 
     # Main loop
-    while running:
+    while running and is_operating_time():
         try:
             run_cycle()
         except Exception as e:
@@ -1109,7 +1115,7 @@ if __name__ == "__main__":
         wait_started_at = datetime.now().isoformat()
         for second_index in range(config.DOWNLOAD_INTERVAL_SEC):
             _log_sleep_heartbeat(second_index)
-            if not running:
+            if not running or not is_operating_time():
                 break
             time.sleep(1)
         logger.info("[Sleep] Wait loop finished: started_at=%s, ended_at=%s, running=%s", wait_started_at, datetime.now().isoformat(), running)

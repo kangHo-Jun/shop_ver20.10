@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
+from operating_schedule import is_operating_time
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -33,11 +34,6 @@ ALERT_COOLDOWN_MIN = int(os.getenv("WATCHDOG_ALERT_COOLDOWN_MIN", "30"))
 AUTO_RECOVER = os.getenv("WATCHDOG_AUTO_RECOVER", "true").lower() == "true"
 RECOVERY_COOLDOWN_MIN = int(os.getenv("WATCHDOG_RECOVERY_COOLDOWN_MIN", "30"))
 RECOVERY_GRACE_MIN = float(os.getenv("WATCHDOG_RECOVERY_GRACE_MIN", "3"))
-RECOVERY_START_HOUR = int(os.getenv("WATCHDOG_RECOVERY_START_HOUR", "6"))
-RECOVERY_START_MINUTE = int(os.getenv("WATCHDOG_RECOVERY_START_MINUTE", "5"))
-RECOVERY_END_HOUR = int(os.getenv("WATCHDOG_RECOVERY_END_HOUR", "16"))
-RECOVERY_END_MINUTE = int(os.getenv("WATCHDOG_RECOVERY_END_MINUTE", "45"))
-OUTSIDE_WINDOW_AUTOSTART = os.getenv("WATCHDOG_OUTSIDE_WINDOW_AUTOSTART", "true").lower() == "true"
 MONITOR_WEBAPP_URL = os.getenv(
     "MONITOR_WEBAPP_URL",
     "https://script.google.com/macros/s/AKfycbw2u655TMN5MHz4udSKBFW9n69joOofTxPhbxCg6aJFIPqRR70SWJJMxzDSkQVvnNB0_g/exec",
@@ -46,7 +42,6 @@ RESTART_CLEAN_TIMEOUT_SEC = int(os.getenv("WATCHDOG_RESTART_CLEAN_TIMEOUT_SEC", 
 ATTACH_FAILURE_THRESHOLD = int(os.getenv("WATCHDOG_ATTACH_FAILURE_THRESHOLD", "3"))
 SERVER_DOWN_RESTART_MIN = int(os.getenv("WATCHDOG_SERVER_DOWN_RESTART_MIN", "10"))
 HALF_ALIVE_RESTART_MIN = int(os.getenv("WATCHDOG_HALF_ALIVE_RESTART_MIN", "15"))
-OUTSIDE_WINDOW_ATTACH_FAIL_GRACE = int(os.getenv("WATCHDOG_OUTSIDE_WINDOW_ATTACH_FAIL_GRACE", "2"))
 
 LOGIN_URL_TOKENS = (
     "/oms/login.jsp",
@@ -166,11 +161,9 @@ def ready_stale_items():
 
 def is_recovery_window(current=None):
     current = current or now()
-    if current.weekday() >= 6:
-        return False
-    start = current.replace(hour=RECOVERY_START_HOUR, minute=RECOVERY_START_MINUTE, second=0, microsecond=0)
-    end = current.replace(hour=RECOVERY_END_HOUR, minute=RECOVERY_END_MINUTE, second=0, microsecond=0)
-    return start <= current <= end
+    # Scheduled start/stop and recovery share the daily operating window.
+    # Legacy recovery-window environment settings must not restart a planned stop.
+    return is_operating_time(current)
 
 
 def minutes_since(start_ts, current=None):
@@ -595,6 +588,8 @@ def recent_recovery_grace_state(current=None):
 
 
 def decide_recovery_action(merged_state, failures, block_force_restart, block_reason):
+    if not merged_state.get("in_recovery_window"):
+        return {"action": "noop", "reason": "outside_operating_hours"}
     if not AUTO_RECOVER:
         return {"action": "alert_only", "reason": "disabled"}
     if not is_recoverable_failure(failures):
@@ -606,16 +601,6 @@ def decide_recovery_action(merged_state, failures, block_force_restart, block_re
 
     if merged_state.get("server_listener_pid") and merged_state.get("browser_attach_ok"):
         return {"action": "noop", "reason": "healthy"}
-
-    if not merged_state.get("in_recovery_window"):
-        if merged_state.get("server_listener_pid") and not merged_state.get("browser_attach_ok"):
-            if merged_state.get("browser_consecutive_attach_failures", 0) <= OUTSIDE_WINDOW_ATTACH_FAIL_GRACE:
-                return {"action": "noop_with_counter", "reason": "outside_window_attach_fail_grace"}
-            return {"action": "alert_only", "reason": "outside_window_attach_fail_persistent"}
-
-        if OUTSIDE_WINDOW_AUTOSTART and not merged_state.get("server_listener_pid"):
-            return {"action": "outside_window_autostart", "reason": "outside_window_server_down"}
-        return {"action": "alert_only", "reason": "outside_window_no_safe_action"}
 
     if not merged_state.get("server_listener_pid") and merged_state.get("browser_attach_ok"):
         return {"action": "restart_server_only", "reason": "edge_ok_server_down"}
@@ -650,11 +635,14 @@ def save_recovery_state(ok, reason, returncode=None):
 
 
 def attempt_recovery(decision):
+    if not is_recovery_window():
+        append_log("recovery_skipped reason=outside_operating_hours")
+        return False
     reason = decision["reason"]
     action = decision["action"]
     append_log(f"recovery_start action={action} reason={reason}")
 
-    if action in {"outside_window_autostart", "restart_server_only"}:
+    if action == "restart_server_only":
         fallback = run_command(["C:\\Windows\\System32\\schtasks.exe", "/Run", "/TN", "V10_AutoStart"])
         append_log(
             f"{action} returncode={fallback.returncode} stdout={fallback.stdout[-500:]} stderr={fallback.stderr[-500:]}"
@@ -670,6 +658,9 @@ def attempt_recovery(decision):
             save_recovery_state(True, reason, result.returncode)
             return True
 
+        if not is_recovery_window():
+            append_log("recovery_fallback_skipped reason=outside_operating_hours")
+            return False
         fallback = run_command(["C:\\Windows\\System32\\schtasks.exe", "/Run", "/TN", "V10_AutoStart"])
         append_log(
             "recovery_fallback_autostart "
@@ -769,6 +760,12 @@ def main():
     parser.add_argument("--no-alert", action="store_true", help="Only print/check, do not send alert")
     args = parser.parse_args()
 
+    if not is_recovery_window():
+        message = "OK: outside_operating_hours (daily 06:00-17:00); monitoring and recovery skipped"
+        append_log(message)
+        print(message)
+        return 0
+
     runtime_state = collect_runtime_state()
     browser_probe = probe_edge_devtools_state()
     login_state = check_login_status(browser_probe)
@@ -786,6 +783,11 @@ def main():
     update_timers(merged_state)
     persist_health_extensions(merged_state)
     failures = collect_failures_from_merged_state(merged_state)
+
+    # Probes may have started before closing time and finished afterwards.
+    if not is_recovery_window():
+        append_log("OK: outside_operating_hours after probes; alert and recovery skipped")
+        return 0
 
     context = {
         "pid_file": merged_state.get("pid_file"),
@@ -850,7 +852,7 @@ def main():
     else:
         append_log("alert_suppressed=cooldown")
 
-    if decision["action"] in {"outside_window_autostart", "restart_server_only", "full_restart_clean", "force_restart_edge"}:
+    if decision["action"] in {"restart_server_only", "full_restart_clean", "force_restart_edge"}:
         recovery_ok = attempt_recovery(decision)
         print(f"recovery_attempted={recovery_ok}")
     elif decision["action"] not in {"noop", "noop_with_counter"}:

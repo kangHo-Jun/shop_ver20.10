@@ -3,6 +3,9 @@ chcp 437 >nul
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
+
 if not exist logs mkdir logs
 
 for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd"') do set "LOG_DATE=%%I"
@@ -72,6 +75,8 @@ set "EDGE_START_ATTEMPT=1"
 
 :restart_edge_attempt
 echo [%date% %time%] Starting Edge debug browser... attempt=!EDGE_START_ATTEMPT! >> "%LOG_FILE%"
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
 powershell -NoProfile -Command "$args = @('--remote-debugging-port=%EDGE_PORT%', '--remote-debugging-address=127.0.0.1', '--user-data-dir=%EDGE_PROFILE_DIR%', '--profile-directory=Default', '--disable-extensions', '--no-first-run', '--no-default-browser-check', 'http://door.yl.co.kr/oms/main.jsp'); $p=Start-Process -FilePath 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' -ArgumentList $args -PassThru; Set-Content -Path '%cd%\%EDGE_PID_FILE%' -Value $p.Id; Write-Output ('Edge PID=' + $p.Id)" >> "%LOG_FILE%" 2>&1
 if errorlevel 1 (
     echo [%date% %time%] Failed to start Edge on attempt !EDGE_START_ATTEMPT!. >> "%LOG_FILE%"
@@ -81,6 +86,8 @@ if errorlevel 1 (
         set "EDGE_START_ATTEMPT=2"
         goto :restart_edge_attempt
     )
+    ".\.venv\Scripts\python.exe" operating_schedule.py
+    if errorlevel 1 exit /b 0
     call "%~dp0notify_failure.bat" "RESTART_CLEAN: failed to start Edge"
     exit /b 1
 )
@@ -102,6 +109,8 @@ if "!EDGE_START_ATTEMPT!"=="1" (
 )
 
 echo [%date% %time%] Edge port %EDGE_PORT% did not open within %EDGE_WAIT_SEC%s after retry. >> "%LOG_FILE%"
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
 call "%~dp0notify_failure.bat" "RESTART_CLEAN: Edge port %EDGE_PORT% did not open"
 exit /b 1
 
@@ -115,6 +124,8 @@ if errorlevel 1 (
         goto :restart_edge_attempt
     )
     echo [%date% %time%] Edge port %EDGE_PORT% opened but health probe still failed after retry. >> "%LOG_FILE%"
+    ".\.venv\Scripts\python.exe" operating_schedule.py
+    if errorlevel 1 exit /b 0
     call "%~dp0notify_failure.bat" "RESTART_CLEAN: Edge port %EDGE_PORT% unhealthy after launch"
     exit /b 1
 )
@@ -122,11 +133,16 @@ echo [%date% %time%] Edge port %EDGE_PORT% ready PID !EDGE_READY!. >> "%LOG_FILE
 > "%EDGE_PID_FILE%" echo !EDGE_READY!
 
 echo [%date% %time%] Starting run_server.py... >> "%LOG_FILE%"
+
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
 echo [%date% %time%] stdout log: %RUN_SERVER_STDOUT% >> "%LOG_FILE%"
 echo [%date% %time%] stderr log: %RUN_SERVER_STDERR% >> "%LOG_FILE%"
 powershell -NoProfile -Command "$p = Start-Process -FilePath '.\.venv\Scripts\python.exe' -ArgumentList 'run_server.py' -WorkingDirectory '%cd%' -RedirectStandardOutput '%cd%\%RUN_SERVER_STDOUT%' -RedirectStandardError '%cd%\%RUN_SERVER_STDERR%' -PassThru; Set-Content -Path '%cd%\%SERVER_PID_FILE%' -Value $p.Id; Write-Output ('Server PID=' + $p.Id)" >> "%LOG_FILE%" 2>&1
 if errorlevel 1 (
     echo [%date% %time%] Failed to start run_server.py. >> "%LOG_FILE%"
+    ".\.venv\Scripts\python.exe" operating_schedule.py
+    if errorlevel 1 exit /b 0
     call "%~dp0notify_failure.bat" "RESTART_CLEAN: failed to start run_server.py"
     exit /b 1
 )
@@ -148,6 +164,8 @@ for /l %%I in (1,1,%SERVER_WAIT_SEC%) do (
         powershell -NoProfile -Command "if (Get-Process -Id %STARTED_SERVER_PID% -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
         if errorlevel 1 (
             echo [%date% %time%] run_server.py PID %STARTED_SERVER_PID% exited before binding port %SERVER_PORT%. >> "%LOG_FILE%"
+            ".\.venv\Scripts\python.exe" operating_schedule.py
+            if errorlevel 1 exit /b 0
             call "%~dp0notify_failure.bat" "RESTART_CLEAN: run_server.py exited before binding port %SERVER_PORT%"
             exit /b 1
         )
@@ -156,6 +174,8 @@ for /l %%I in (1,1,%SERVER_WAIT_SEC%) do (
 )
 
 echo [%date% %time%] Server port %SERVER_PORT% did not open within %SERVER_WAIT_SEC%s. >> "%LOG_FILE%"
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
 call "%~dp0notify_failure.bat" "RESTART_CLEAN: server port %SERVER_PORT% did not open"
 exit /b 1
 
@@ -169,6 +189,8 @@ for /l %%I in (1,1,%APP_LOG_WAIT_SEC%) do (
 )
 
 echo [%date% %time%] WARNING: app_%LOG_DATE%.json not found after %APP_LOG_WAIT_SEC%s. >> "%LOG_FILE%"
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
 call "%~dp0notify_failure.bat" "RESTART_CLEAN: app_%LOG_DATE%.json not found"
 exit /b 1
 

@@ -3,6 +3,9 @@ chcp 437 >nul
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
+
 if not exist logs mkdir logs
 
 for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd"') do set "LOG_DATE=%%I"
@@ -68,11 +71,16 @@ if defined SERVER_LISTENER_PID goto :done
 
 if exist "%SERVER_PID_FILE%" del "%SERVER_PID_FILE%" >nul 2>&1
 echo [%date% %time%] Starting run_server.py... >> "%LOG_FILE%"
+
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
 echo [%date% %time%] stdout log: %RUN_SERVER_STDOUT% >> "%LOG_FILE%"
 echo [%date% %time%] stderr log: %RUN_SERVER_STDERR% >> "%LOG_FILE%"
 powershell -NoProfile -Command "$p = Start-Process -FilePath '.\.venv\Scripts\python.exe' -ArgumentList 'run_server.py' -WorkingDirectory '%cd%' -RedirectStandardOutput '%cd%\%RUN_SERVER_STDOUT%' -RedirectStandardError '%cd%\%RUN_SERVER_STDERR%' -PassThru; Set-Content -Path '%cd%\%SERVER_PID_FILE%' -Value $p.Id"
 if errorlevel 1 (
     echo [%date% %time%] Failed to start run_server.py >> "%LOG_FILE%"
+    ".\.venv\Scripts\python.exe" operating_schedule.py
+    if errorlevel 1 exit /b 0
     call "%~dp0notify_failure.bat" "START_SCHEDULED: failed to start run_server.py"
     exit /b 1
 )
@@ -96,6 +104,8 @@ for /l %%N in (1,1,%SERVER_WAIT_SEC%) do (
         powershell -NoProfile -Command "if (Get-Process -Id %STARTED_SERVER_PID% -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
         if errorlevel 1 (
             echo [%date% %time%] run_server.py PID %STARTED_SERVER_PID% exited before binding port %SERVER_PORT%. >> "%LOG_FILE%"
+            ".\.venv\Scripts\python.exe" operating_schedule.py
+            if errorlevel 1 exit /b 0
             call "%~dp0notify_failure.bat" "START_SCHEDULED: run_server.py exited before binding port %SERVER_PORT%"
             exit /b 1
         )
@@ -104,6 +114,8 @@ for /l %%N in (1,1,%SERVER_WAIT_SEC%) do (
 )
 
 echo [%date% %time%] run_server.py did not bind port %SERVER_PORT% within %SERVER_WAIT_SEC%s >> "%LOG_FILE%"
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
 call "%~dp0notify_failure.bat" "START_SCHEDULED: run_server.py did not bind port %SERVER_PORT%"
 exit /b 1
 
@@ -137,6 +149,8 @@ if defined EDGE_LISTENER_PID (
         echo [%date% %time%] PID=!EDGE_LISTENER_PID! ProcessName=!EDGE_PROCESS_NAME! >> "%LOG_FILE%"
         echo [%date% %time%] CommandLine=!EDGE_CMDLINE! >> "%LOG_FILE%"
         echo [%date% %time%] START_SCHEDULED aborted to avoid reusing the wrong Edge profile. >> "%LOG_FILE%"
+        ".\.venv\Scripts\python.exe" operating_schedule.py
+        if errorlevel 1 exit /b 0
         call "%~dp0notify_failure.bat" "START_SCHEDULED: %EDGE_PORT% owned by non-Youngrim-noext profile PID=!EDGE_LISTENER_PID!"
         exit /b 1
     )
@@ -156,6 +170,8 @@ set "EDGE_START_ATTEMPT=1"
 
 :start_edge_attempt
 echo [%date% %time%] Starting dedicated Edge debug browser... attempt=!EDGE_START_ATTEMPT! >> "%LOG_FILE%"
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
 powershell -NoProfile -Command "$args = @('--remote-debugging-port=9333', '--remote-debugging-address=127.0.0.1', '--user-data-dir=%EDGE_PROFILE_DIR%', '--profile-directory=Default', '--disable-extensions', '--no-first-run', '--no-default-browser-check', 'http://door.yl.co.kr/oms/main.jsp'); $p = Start-Process -FilePath 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe' -ArgumentList $args -PassThru; Set-Content -Path '%cd%\%EDGE_PID_FILE%' -Value $p.Id"
 if errorlevel 1 (
     echo [%date% %time%] Failed to start Edge debug browser on attempt !EDGE_START_ATTEMPT! >> "%LOG_FILE%"
@@ -165,6 +181,8 @@ if errorlevel 1 (
         set "EDGE_START_ATTEMPT=2"
         goto :start_edge_attempt
     )
+    ".\.venv\Scripts\python.exe" operating_schedule.py
+    if errorlevel 1 exit /b 0
     call "%~dp0notify_failure.bat" "START_SCHEDULED: failed to start Edge debug browser"
     exit /b 1
 )
@@ -188,6 +206,8 @@ if "!EDGE_START_ATTEMPT!"=="1" (
 )
 
 echo [%date% %time%] Edge debug port %EDGE_PORT% did not become ready within %EDGE_WAIT_SEC%s after retry >> "%LOG_FILE%"
+".\.venv\Scripts\python.exe" operating_schedule.py
+if errorlevel 1 exit /b 0
 call "%~dp0notify_failure.bat" "START_SCHEDULED: Edge debug port %EDGE_PORT% not ready"
 exit /b 1
 
@@ -201,6 +221,8 @@ if errorlevel 1 (
         goto :start_edge_attempt
     )
     echo [%date% %time%] Edge debug port %EDGE_PORT% opened but health probe still failed after retry. >> "%LOG_FILE%"
+    ".\.venv\Scripts\python.exe" operating_schedule.py
+    if errorlevel 1 exit /b 0
     call "%~dp0notify_failure.bat" "START_SCHEDULED: Edge debug port %EDGE_PORT% unhealthy after launch"
     exit /b 1
 )
