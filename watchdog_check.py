@@ -256,54 +256,35 @@ def check_approval_status_via_attach(port=EDGE_PORT, require_youngrim=True, time
             "error": f"missing {ATTACH_PROBE_SCRIPT.name}",
         }
 
-    result = run_command(
-        [
-            sys.executable,
-            str(ATTACH_PROBE_SCRIPT),
-            "--port",
-            str(port),
-            "--timeout-sec",
-            "10",
-            "--retries",
-            "1",
-            "--sleep-sec",
-            "1",
-            "--dump-json",
-        ],
-        timeout_sec=timeout_sec,
-    )
+    command = [
+        sys.executable,
+        str(ATTACH_PROBE_SCRIPT),
+        "--port",
+        str(port),
+        "--timeout-sec",
+        "10",
+        "--retries",
+        "1",
+        "--sleep-sec",
+        "1",
+    ]
     if require_youngrim:
-        result = run_command(
-            [
-                sys.executable,
-                str(ATTACH_PROBE_SCRIPT),
-                "--port",
-                str(port),
-                "--timeout-sec",
-                "10",
-                "--retries",
-                "1",
-                "--sleep-sec",
-                "1",
-                "--require-youngrim",
-                "--dump-json",
-            ],
-            timeout_sec=timeout_sec,
-        )
-    if result.returncode != 0:
-        return {
-            "attach_ok": False,
-            "approval_required_suspected": False,
-            "login_required": False,
-            "probe_url": None,
-            "probe_title": None,
-            "matched_text": None,
-            "error": (result.stdout or result.stderr or "attach probe failed").strip()[:500],
-        }
-
+        command.append("--require-youngrim")
+    command.append("--dump-json")
+    result = run_command(command, timeout_sec=timeout_sec)
     try:
         payload = json.loads((result.stdout or "").strip())
     except Exception as exc:
+        if result.returncode != 0:
+            return {
+                "attach_ok": False,
+                "approval_required_suspected": False,
+                "login_required": False,
+                "probe_url": None,
+                "probe_title": None,
+                "matched_text": None,
+                "error": (result.stdout or result.stderr or "attach probe failed").strip()[:500],
+            }
         return {
             "attach_ok": False,
             "approval_required_suspected": False,
@@ -317,6 +298,17 @@ def check_approval_status_via_attach(port=EDGE_PORT, require_youngrim=True, time
     current_url = str(payload.get("current_url") or "")
     title = str(payload.get("title") or "")
     page_text = str(payload.get("page_text_excerpt") or "")
+
+    if result.returncode != 0:
+        return {
+            "attach_ok": False,
+            "approval_required_suspected": False,
+            "login_required": any(token in current_url for token in LOGIN_URL_TOKENS),
+            "probe_url": current_url or None,
+            "probe_title": title or None,
+            "matched_text": None,
+            "error": str(payload.get("error") or payload.get("message") or "attach probe failed")[:500],
+        }
 
     matched_text = None
     approval_required_suspected = False
@@ -520,7 +512,11 @@ def collect_failures_from_merged_state(merged_state):
         failures.append("approval_required_suspected: possible new-device/admin approval page")
 
     if edge_listener and not merged_state.get("browser_attach_ok"):
-        failures.append(f"edge attach probe failed: port {EDGE_PORT} unreachable for Selenium attach")
+        attach_error = str(merged_state.get("browser_attach_error") or "unknown attach failure")
+        if attach_error.startswith("attached but unexpected url="):
+            failures.append(f"edge attach probe found no usable Youngrim tab: {attach_error}")
+        else:
+            failures.append(f"edge Selenium attach failed on port {EDGE_PORT}: {attach_error}")
 
     stale_ready = ready_stale_items()
     if stale_ready:
@@ -559,7 +555,7 @@ def is_recoverable_failure(failures):
         "health_status stale",
         "READY files stale",
         "upload not completed",
-        "edge attach probe failed",
+        "edge Selenium attach failed",
     )
     return any(item.startswith(prefixes) for item in failures)
 

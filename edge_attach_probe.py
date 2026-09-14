@@ -59,6 +59,15 @@ def probe_details(port, timeout_sec, require_youngrim):
         driver.set_page_load_timeout(timeout_sec)
         driver.set_script_timeout(timeout_sec)
 
+        if require_youngrim:
+            for handle in driver.window_handles:
+                try:
+                    driver.switch_to.window(handle)
+                    if "door.yl.co.kr/oms/" in str(driver.current_url or ""):
+                        break
+                except Exception:
+                    continue
+
         current_url = str(driver.current_url or "")
         title = str(driver.title or "")
         page_source = str(driver.page_source or "")
