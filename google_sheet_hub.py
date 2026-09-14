@@ -134,6 +134,19 @@ class GoogleSheetHub:
         self._worksheets[name] = worksheet
         return worksheet
 
+    def _ensure_row_capacity(self, worksheet, needed_rows):
+        current_rows = worksheet.row_count
+        if needed_rows <= current_rows:
+            return
+        extra = needed_rows - current_rows + 100
+        worksheet.add_rows(extra)
+        logger.info(
+            "[SheetHub] Expanded %s from %s to %s rows",
+            worksheet.title,
+            current_rows,
+            worksheet.row_count,
+        )
+
     def _ensure_structure(self):
         sheet1 = self._worksheet(self.SHEET1_NAME)
         sheet2 = self._worksheet(self.SHEET2_NAME)
@@ -270,6 +283,7 @@ class GoogleSheetHub:
         end_col = self._column_letter(max(len(row) for row in rows))
         normalized = [list(row) for row in rows]
         end_row = start_row + len(normalized) - 1
+        self._ensure_row_capacity(sheet1, end_row)
         sheet1.update(f"A{start_row}:{end_col}{end_row}", normalized)
         return end_row - 4
 
@@ -280,6 +294,7 @@ class GoogleSheetHub:
 
         deduped_rows = list(dict.fromkeys(tuple(row) for row in extracted_rows))
         sheet2 = self._worksheet(self.SHEET2_NAME)
+        self._ensure_row_capacity(sheet2, 1 + len(deduped_rows))
         sheet2.update(f"A2:B{1 + len(deduped_rows)}", [list(row) for row in deduped_rows])
 
     def _append_sheet10_rows(self, rows, saved_at, file_names):
