@@ -67,6 +67,7 @@ APPROVAL_TITLE_PATTERNS = (
 )
 HEALTH_EXTENSION_FIELDS = (
     "browser_attach_ok",
+    "browser_attach_error_type",
     "browser_last_attach_ok_at",
     "browser_last_attach_fail_at",
     "browser_consecutive_attach_failures",
@@ -253,6 +254,7 @@ def check_approval_status_via_attach(port=EDGE_PORT, require_youngrim=True, time
             "probe_url": None,
             "probe_title": None,
             "matched_text": None,
+            "error_type": "probe_unavailable",
             "error": f"missing {ATTACH_PROBE_SCRIPT.name}",
         }
 
@@ -283,6 +285,7 @@ def check_approval_status_via_attach(port=EDGE_PORT, require_youngrim=True, time
                 "probe_url": None,
                 "probe_title": None,
                 "matched_text": None,
+                "error_type": "selenium_attach_failed",
                 "error": (result.stdout or result.stderr or "attach probe failed").strip()[:500],
             }
         return {
@@ -292,6 +295,7 @@ def check_approval_status_via_attach(port=EDGE_PORT, require_youngrim=True, time
             "probe_url": None,
             "probe_title": None,
             "matched_text": None,
+            "error_type": "invalid_probe_output",
             "error": f"invalid attach json: {exc}",
         }
 
@@ -307,6 +311,7 @@ def check_approval_status_via_attach(port=EDGE_PORT, require_youngrim=True, time
             "probe_url": current_url or None,
             "probe_title": title or None,
             "matched_text": None,
+            "error_type": str(payload.get("error_type") or "selenium_attach_failed"),
             "error": str(payload.get("error") or payload.get("message") or "attach probe failed")[:500],
         }
 
@@ -333,6 +338,7 @@ def check_approval_status_via_attach(port=EDGE_PORT, require_youngrim=True, time
         "probe_url": current_url or None,
         "probe_title": title or None,
         "matched_text": matched_text,
+        "error_type": None,
         "error": None,
     }
 
@@ -379,6 +385,7 @@ def merge_runtime_and_browser_state(runtime_state, browser_probe, login_state, a
             "browser_last_probe_url": approval_state.get("probe_url"),
             "browser_last_probe_title": approval_state.get("probe_title"),
             "browser_probe_matched_text": approval_state.get("matched_text"),
+            "browser_attach_error_type": approval_state.get("error_type"),
             "browser_attach_error": approval_state.get("error"),
         }
     )
@@ -430,6 +437,7 @@ def persist_health_extensions(merged_state):
     base.update(
         {
             "browser_attach_ok": merged_state.get("browser_attach_ok"),
+            "browser_attach_error_type": merged_state.get("browser_attach_error_type"),
             "browser_last_attach_ok_at": iso_or_none(merged_state.get("browser_last_attach_ok_at")),
             "browser_last_attach_fail_at": iso_or_none(merged_state.get("browser_last_attach_fail_at")),
             "browser_consecutive_attach_failures": merged_state.get("browser_consecutive_attach_failures"),
@@ -513,7 +521,7 @@ def collect_failures_from_merged_state(merged_state):
 
     if edge_listener and not merged_state.get("browser_attach_ok"):
         attach_error = str(merged_state.get("browser_attach_error") or "unknown attach failure")
-        if attach_error.startswith("attached but unexpected url="):
+        if merged_state.get("browser_attach_error_type") == "youngrim_tab_not_found":
             failures.append(f"edge attach probe found no usable Youngrim tab: {attach_error}")
         else:
             failures.append(f"edge Selenium attach failed on port {EDGE_PORT}: {attach_error}")
@@ -772,6 +780,7 @@ def main():
         "probe_url": None,
         "probe_title": None,
         "matched_text": None,
+        "error_type": "port_not_listening",
         "error": "port not listening",
     }
 

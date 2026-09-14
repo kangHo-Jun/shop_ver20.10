@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from selenium import webdriver
+from selenium.common.exceptions import NoSuchWindowException
 from selenium.webdriver.edge.options import Options as EdgeOptions
 from selenium.webdriver.edge.service import Service as EdgeService
 
@@ -65,7 +66,7 @@ def probe_details(port, timeout_sec, require_youngrim):
                     driver.switch_to.window(handle)
                     if "door.yl.co.kr/oms/" in str(driver.current_url or ""):
                         break
-                except Exception:
+                except NoSuchWindowException:
                     continue
 
         current_url = str(driver.current_url or "")
@@ -76,6 +77,7 @@ def probe_details(port, timeout_sec, require_youngrim):
         if require_youngrim and "door.yl.co.kr/oms/" not in current_url:
             return {
                 "ok": False,
+                "error_type": "youngrim_tab_not_found",
                 "message": f"attached but unexpected url={current_url or 'blank'} title={title or 'blank'}",
                 "current_url": current_url or None,
                 "title": title or None,
@@ -84,6 +86,7 @@ def probe_details(port, timeout_sec, require_youngrim):
 
         return {
             "ok": True,
+            "error_type": None,
             "message": f"attach ok url={current_url or 'blank'} title={title or 'blank'}",
             "current_url": current_url or None,
             "title": title or None,
@@ -129,7 +132,12 @@ def main():
             last_error = payload["message"]
         except Exception as exc:
             last_error = str(exc)
-            last_payload = {"ok": False, "attempt": attempt, "error": last_error}
+            last_payload = {
+                "ok": False,
+                "error_type": "selenium_attach_failed",
+                "attempt": attempt,
+                "error": last_error,
+            }
 
         if attempt < retries:
             time.sleep(args.sleep_sec)

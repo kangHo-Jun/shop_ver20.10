@@ -51,6 +51,18 @@ class _Driver:
         pass
 
 
+class _DriverWithUnreadableTarget(_Driver):
+    def __init__(self):
+        super().__init__()
+        self.window_handles = ["youngrim", "newtab"]
+
+    @property
+    def current_url(self):
+        if self.active_handle == "youngrim":
+            raise RuntimeError("target read failed")
+        return self.pages[self.active_handle][0]
+
+
 class EdgeAttachProbeTests(unittest.TestCase):
     def test_finds_youngrim_tab_when_webdriver_initially_selects_new_tab(self):
         with patch("edge_attach_probe.webdriver.Edge", return_value=_Driver()):
@@ -59,9 +71,15 @@ class EdgeAttachProbeTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["current_url"], "http://door.yl.co.kr/oms/main.jsp")
 
+    def test_does_not_hide_a_target_read_failure_as_missing_youngrim_tab(self):
+        with patch("edge_attach_probe.webdriver.Edge", return_value=_DriverWithUnreadableTarget()):
+            with self.assertRaisesRegex(RuntimeError, "target read failed"):
+                edge_attach_probe.probe_details(9333, 10, require_youngrim=True)
+
     def test_watchdog_preserves_failed_probe_url_title_and_reason(self):
         payload = {
             "ok": False,
+            "error_type": "youngrim_tab_not_found",
             "message": "attached but unexpected url=https://ntp.msn.com/edge/ntp title=새 탭",
             "current_url": "https://ntp.msn.com/edge/ntp",
             "title": "새 탭",
@@ -75,6 +93,7 @@ class EdgeAttachProbeTests(unittest.TestCase):
         self.assertEqual(result["probe_url"], "https://ntp.msn.com/edge/ntp")
         self.assertEqual(result["probe_title"], "새 탭")
         self.assertEqual(result["error"], payload["message"])
+        self.assertEqual(result["error_type"], "youngrim_tab_not_found")
         self.assertEqual(run_command.call_count, 1)
 
     def test_watchdog_distinguishes_wrong_target_from_unreachable_port(self):
@@ -92,7 +111,8 @@ class EdgeAttachProbeTests(unittest.TestCase):
             "login_required": False,
             "approval_required_suspected": False,
             "browser_attach_ok": False,
-            "browser_attach_error": "attached but unexpected url=https://ntp.msn.com/edge/ntp title=새 탭",
+            "browser_attach_error_type": "youngrim_tab_not_found",
+            "browser_attach_error": "diagnostic wording can change independently",
         }
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(watchdog_check, "STATE_FILE", Path(directory) / "state.json"), \
@@ -101,7 +121,7 @@ class EdgeAttachProbeTests(unittest.TestCase):
 
         self.assertEqual(
             failures,
-            ["edge attach probe found no usable Youngrim tab: attached but unexpected url=https://ntp.msn.com/edge/ntp title=새 탭"],
+            ["edge attach probe found no usable Youngrim tab: diagnostic wording can change independently"],
         )
 
 
