@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -21,6 +22,7 @@ LOCK_FILE = LOGS_DIR / "v11.lock"
 HEALTH_STATUS_FILE = LOGS_DIR / "health_status.json"
 WATCHDOG_STATE_FILE = LOGS_DIR / "watchdog_alert_state.json"
 WATCHDOG_RECOVERY_STATE_FILE = LOGS_DIR / "watchdog_recovery_state.json"
+WATCHDOG_HEALTH_EXTENSIONS_FILE = LOGS_DIR / "watchdog_health_extensions.json"
 RESTART_CLEAN_BAT = BASE_DIR / "RESTART_CLEAN.bat"
 ALERT_EMAIL_SCRIPT = BASE_DIR / "send_alert_email.py"
 ATTACH_PROBE_SCRIPT = BASE_DIR / "edge_attach_probe.py"
@@ -42,6 +44,11 @@ RESTART_CLEAN_TIMEOUT_SEC = int(os.getenv("WATCHDOG_RESTART_CLEAN_TIMEOUT_SEC", 
 ATTACH_FAILURE_THRESHOLD = int(os.getenv("WATCHDOG_ATTACH_FAILURE_THRESHOLD", "3"))
 SERVER_DOWN_RESTART_MIN = int(os.getenv("WATCHDOG_SERVER_DOWN_RESTART_MIN", "10"))
 HALF_ALIVE_RESTART_MIN = int(os.getenv("WATCHDOG_HALF_ALIVE_RESTART_MIN", "15"))
+# No upload heartbeat is emitted by the server. Document completion is progress;
+# ordinary app-log activity alone must not extend an upload indefinitely.
+UPLOAD_STALL_MIN = 10
+UPLOAD_MAX_MIN = 30
+CLOCK_SKEW_SEC = 60
 
 LOGIN_URL_TOKENS = (
     "/oms/login.jsp",
@@ -95,7 +102,8 @@ def parse_iso(value):
     if not value:
         return None
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).replace(tzinfo=None)
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return parsed.astimezone().replace(tzinfo=None) if parsed.tzinfo else parsed
     except Exception:
         return None
 
@@ -145,6 +153,88 @@ def load_json(path):
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def refresh_upload_snapshot(merged_state):
+    """Read a stable pair without writing or importing the running server.
+
+    Server JSON writes truncate in place. Retry brief partial/concurrent writes,
+    but expose persistent corruption instead of reusing an old success snapshot.
+    """
+    health = state = None
+    for attempt in range(3):
+        try:
+            health_text = HEALTH_STATUS_FILE.read_text(encoding="utf-8")
+            state_text = STATE_FILE.read_text(encoding="utf-8")
+            health = json.loads(health_text)
+            state = json.loads(state_text)
+            if (health_text == HEALTH_STATUS_FILE.read_text(encoding="utf-8")
+                    and state_text == STATE_FILE.read_text(encoding="utf-8")):
+                break
+        except (OSError, ValueError):
+            pass
+        health = state = None
+        if attempt < 2:
+            time.sleep(0.02)
+    if health is None:
+        # A missing/corrupt document state must not hide a separately stable,
+        # explicit upload_error in the server's health file.
+        try:
+            health_text = HEALTH_STATUS_FILE.read_text(encoding="utf-8")
+            candidate = json.loads(health_text)
+            if health_text == HEALTH_STATUS_FILE.read_text(encoding="utf-8"):
+                health = candidate
+        except (OSError, ValueError):
+            pass
+    valid_health = isinstance(health, dict) and isinstance(health.get("status"), str)
+    valid_state = (isinstance(state, dict)
+                   and all(isinstance(state.get(t), dict) for t in ("estimate", "ledger"))
+                   and all(isinstance(item, dict) and isinstance(item.get("status"), str)
+                           and isinstance(item.get("timestamps", {}), dict)
+                           for t in ("estimate", "ledger") for item in state[t].values()))
+    merged_state["health"] = health if valid_health else {}
+    merged_state["upload_state"] = state if valid_state else None
+    merged_state["now_ts"] = now()
+    merged_state["upload_snapshot_errors"] = []
+    if not valid_health:
+        merged_state["upload_snapshot_errors"].append("health_status.json missing or invalid")
+    if not valid_state:
+        merged_state["upload_snapshot_errors"].append("v10_state.json missing or invalid; remaining_ready=unknown")
+    remaining = (sum(item.get("status") == "READY" for t in ("estimate", "ledger")
+                     for item in state[t].values()) if valid_state else None)
+    merged_state["remaining_ready_count"] = remaining
+    return merged_state
+
+
+def upload_failure(merged_state):
+    health = merged_state.get("health") or {}
+    status = health.get("status")
+    if status not in {"upload_started", "upload_error"}:
+        return None, False
+    remaining = merged_state.get("remaining_ready_count")
+    suffix = f"status={status} remaining_ready={remaining if remaining is not None else 'unknown'}"
+    # Explicit errors must be visible even if every document left READY already.
+    if status == "upload_error":
+        return f"upload not completed: {suffix}", False
+    started = parse_iso(health.get("timestamp"))
+    current = merged_state["now_ts"]
+    if started is None:
+        return f"upload not completed: {suffix}; upload timestamp invalid", False
+    if (started - current).total_seconds() > CLOCK_SKEW_SEC:
+        return f"upload not completed: {suffix}; upload clock ahead", False
+    progress = started
+    for items in (merged_state.get("upload_state") or {}).values():
+        for item in items.values():
+            completed = parse_iso((item.get("timestamps") or {}).get("COMPLETED"))
+            if completed and completed >= started:
+                if (completed - current).total_seconds() > CLOCK_SKEW_SEC:
+                    return f"upload not completed: {suffix}; progress clock ahead", False
+                progress = max(progress, completed)
+    total_min = max(0, (current - started).total_seconds() / 60)
+    idle_min = max(0, (current - progress).total_seconds() / 60)
+    if total_min >= UPLOAD_MAX_MIN or idle_min >= UPLOAD_STALL_MIN:
+        return f"upload not completed: {suffix} idle={idle_min:.1f}min total={total_min:.1f}min", False
+    return None, True
 
 
 def ready_stale_items():
@@ -353,6 +443,11 @@ def collect_runtime_state():
     app_log = LOGS_DIR / f"app_{today}.json"
     pid_text = read_text(PID_FILE)
     pid_alive = is_pid_alive(pid_text) if pid_text else False
+    health = load_json(HEALTH_STATUS_FILE)
+    health = dict(health) if isinstance(health, dict) else {}
+    extensions = load_json(WATCHDOG_HEALTH_EXTENSIONS_FILE)
+    if isinstance(extensions, dict):
+        health.update({key: extensions[key] for key in HEALTH_EXTENSION_FIELDS if key in extensions})
     return {
         "now_ts": current,
         "today": today,
@@ -365,7 +460,7 @@ def collect_runtime_state():
         "server_listener_pid": listener_pid(SERVER_PORT),
         "edge_listener_pid": listener_pid(EDGE_PORT),
         "lock_file": read_text(LOCK_FILE),
-        "health": load_json(HEALTH_STATUS_FILE) or {},
+        "health": health,
         "in_recovery_window": is_recovery_window(current),
     }
 
@@ -433,7 +528,9 @@ def update_timers(merged_state):
 
 
 def persist_health_extensions(merged_state):
-    base = load_json(HEALTH_STATUS_FILE) or {}
+    # The server owns health_status.json and writes in place. Never race its
+    # completion transition by rewriting that file from a watchdog process.
+    base = {}
     base.update(
         {
             "browser_attach_ok": merged_state.get("browser_attach_ok"),
@@ -449,16 +546,17 @@ def persist_health_extensions(merged_state):
             "server_down_since": iso_or_none(merged_state.get("server_down_since")),
         }
     )
-    HEALTH_STATUS_FILE.write_text(json.dumps(base, ensure_ascii=False, indent=2), encoding="utf-8")
+    WATCHDOG_HEALTH_EXTENSIONS_FILE.write_text(json.dumps(base, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def collect_failures_from_merged_state(merged_state):
-    failures = []
+    failures = list(merged_state.get("upload_snapshot_errors") or [])
     pid_text = merged_state.get("pid_file")
     server_listener = merged_state.get("server_listener_pid")
     edge_listener = merged_state.get("edge_listener_pid")
     app_log_age = merged_state.get("app_log_age_min")
     health = merged_state.get("health") if isinstance(merged_state.get("health"), dict) else {}
+    upload_problem, upload_in_progress = upload_failure(merged_state)
 
     if not pid_text:
         failures.append("run_server.pid missing")
@@ -496,16 +594,18 @@ def collect_failures_from_merged_state(merged_state):
         failures.append(f"app log stale: {merged_state['app_log_name']} age={app_log_age:.1f}min")
 
     if not health:
-        if not server_listener or app_log_age is None or app_log_age > APP_LOG_STALE_MIN:
+        if "health_status.json missing or invalid" not in failures:
             failures.append("health_status.json missing or invalid")
-    elif health_time and merged_state["now_ts"] - health_time > timedelta(minutes=HEALTH_STALE_MIN):
+    elif health_time and merged_state["now_ts"] - health_time > timedelta(minutes=HEALTH_STALE_MIN) and not upload_in_progress:
         age_min = (merged_state["now_ts"] - health_time).total_seconds() / 60
         failures.append(f"health_status stale: age={age_min:.1f}min status={health.get('status')}")
 
-    if health.get("status") in {"upload_started", "upload_error"}:
-        remaining_ready = int(health.get("remaining_ready_count") or health.get("ready_count") or 0)
-        if remaining_ready > 0:
-            failures.append(f"upload not completed: status={health.get('status')} remaining_ready={remaining_ready}")
+    if upload_problem:
+        failures.append(upload_problem)
+    if health and not health_time:
+        failures.append("health_status timestamp missing or invalid")
+    elif health_time and (health_time - merged_state["now_ts"]).total_seconds() > CLOCK_SKEW_SEC:
+        failures.append("health_status clock ahead")
 
     for page in health.get("download_pages") or []:
         actionable = int(page.get("actionable_rows") or 0)
@@ -526,10 +626,17 @@ def collect_failures_from_merged_state(merged_state):
         else:
             failures.append(f"edge Selenium attach failed on port {EDGE_PORT}: {attach_error}")
 
-    stale_ready = ready_stale_items()
-    if stale_ready:
-        sample = ", ".join(item["key"] for item in stale_ready[:5])
-        failures.append(f"READY files stale: count={len(stale_ready)} sample={sample}")
+    # Use the same stable state snapshot, including ledger documents. While an
+    # upload is demonstrably within its budget, READY age alone is not a failure.
+    cutoff = merged_state["now_ts"] - timedelta(minutes=READY_STALE_MIN)
+    stale_ready = []
+    for items in (merged_state.get("upload_state") or {}).values():
+        for item in items.values():
+            ready_at = parse_iso((item.get("timestamps") or {}).get("READY"))
+            if item.get("status") == "READY" and ready_at and ready_at < cutoff:
+                stale_ready.append(item)
+    if stale_ready and not upload_in_progress:
+        failures.append(f"READY files stale: count={len(stale_ready)}")
 
     return failures
 
@@ -787,6 +894,7 @@ def main():
     merged_state = merge_runtime_and_browser_state(runtime_state, browser_probe, login_state, approval_state)
     update_timers(merged_state)
     persist_health_extensions(merged_state)
+    refresh_upload_snapshot(merged_state)
     failures = collect_failures_from_merged_state(merged_state)
 
     # Probes may have started before closing time and finished afterwards.
@@ -802,6 +910,7 @@ def main():
         "app_log": merged_state.get("app_log_path"),
         "app_log_age_min": merged_state.get("app_log_age_min"),
         "health_status": merged_state.get("health", {}).get("status"),
+        "remaining_ready_count": merged_state.get("remaining_ready_count"),
         "browser_login_state": merged_state.get("browser_login_state"),
         "approval_required_suspected": merged_state.get("approval_required_suspected"),
         "browser_attach_ok": merged_state.get("browser_attach_ok"),
@@ -846,6 +955,18 @@ def main():
         return 2
 
     should_alert = decision["action"] != "noop_with_counter" and should_send_alert(signature)
+    # Also revalidate when alerts are on cooldown: recovery must not use an old
+    # upload failure. Runtime/browser failures remain independently actionable.
+    refresh_upload_snapshot(merged_state)
+    failures = collect_failures_from_merged_state(merged_state)
+    if not failures:
+        append_log("OK: latest state cleared failures before alert")
+        return 0
+    message = " | ".join(failures)
+    signature = "\n".join(sorted(failures))
+    context["health_status"] = merged_state.get("health", {}).get("status")
+    context["remaining_ready_count"] = merged_state.get("remaining_ready_count")
+    decision = decide_recovery_action(merged_state, failures, block_force_restart, block_reason)
     if should_alert:
         ok, response = send_alert(message[:1500])
         append_log(f"alert_sent={ok} response={response[:500]}")
