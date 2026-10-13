@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -23,6 +24,7 @@ HEALTH_STATUS_FILE = LOGS_DIR / "health_status.json"
 WATCHDOG_STATE_FILE = LOGS_DIR / "watchdog_alert_state.json"
 WATCHDOG_RECOVERY_STATE_FILE = LOGS_DIR / "watchdog_recovery_state.json"
 WATCHDOG_HEALTH_EXTENSIONS_FILE = LOGS_DIR / "watchdog_health_extensions.json"
+PID_PROBE_STATE_FILE = LOGS_DIR / "watchdog_pid_probe_state.json"
 RESTART_CLEAN_BAT = BASE_DIR / "RESTART_CLEAN.bat"
 ALERT_EMAIL_SCRIPT = BASE_DIR / "send_alert_email.py"
 ATTACH_PROBE_SCRIPT = BASE_DIR / "edge_attach_probe.py"
@@ -116,18 +118,176 @@ def run_command(args, timeout_sec=10):
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout_sec, check=False)
     except Exception as exc:
-        return subprocess.CompletedProcess(args, 1, "", str(exc))
+        result = subprocess.CompletedProcess(args, 1, "", str(exc))
+        result.error_type = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "execution_error"
+        return result
+
+
+def native_pid_probe(pid):
+    """Read process identity through Windows, without another shell process."""
+    import ctypes
+    from ctypes import wintypes
+    try:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                    ctypes.POINTER(wintypes.DWORD)]
+        handle = kernel.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            error = ctypes.get_last_error()
+            return {"state": "absent"} if error == 87 else {
+                "state": "unknown", "error_type": "access_denied" if error == 5 else "native_query_error"}
+        try:
+            exit_code = wintypes.DWORD()
+            if not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return {"state": "unknown", "error_type": "native_query_error"}
+            if exit_code.value != 259:  # STILL_ACTIVE
+                return {"state": "absent"}
+            times = [wintypes.FILETIME() for _ in range(4)]
+            size = wintypes.DWORD(32768)
+            image = ctypes.create_unicode_buffer(size.value)
+            if (not kernel.GetProcessTimes(handle, *(ctypes.byref(value) for value in times))
+                    or not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size))):
+                return {"state": "unknown", "error_type": "native_metadata_error"}
+            ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            started = datetime.fromtimestamp((ticks - 116444736000000000) / 10000000)
+            return {"state": "alive", "pid": pid, "name": Path(image.value).stem,
+                    "started_at": started.isoformat()}
+        finally:
+            kernel.CloseHandle(handle)
+    except Exception:
+        return {"state": "unknown", "error_type": "native_execution_error"}
+
+
+def probe_pid(pid_text):
+    try:
+        pid = int(str(pid_text).strip())
+        if pid <= 0:
+            raise ValueError()
+    except Exception:
+        return {"state": "unknown", "error_type": "invalid_pid", "source": "validation"}
+    # Exit 3 and an explicit payload distinguish absence from shell failure.
+    command = (
+        f"try {{ $p=Get-Process -Id {pid} -ErrorAction Stop; "
+        "@{state='alive';pid=$p.Id;name=$p.ProcessName;started_at=$p.StartTime.ToString('o')} "
+        "| ConvertTo-Json -Compress; exit 0 } catch { "
+        "if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { "
+        "Write-Output '{\"state\":\"absent\"}'; exit 3 } "
+        "else { Write-Output '{\"state\":\"unknown\"}'; exit 4 } }"
+    )
+    result = run_command(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+    )
+    try:
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError()
+    except (ValueError, TypeError):
+        payload = {}
+    if (result.returncode == 0 and payload.get("state") == "alive"
+            and payload.get("pid") == pid and parse_iso(payload.get("started_at"))
+            and isinstance(payload.get("name"), str)):
+        return {key: payload[key] for key in ("state", "pid", "name", "started_at")} | {"source": "powershell"}
+    absent = result.returncode == 3 and payload.get("state") == "absent"
+    error_type = getattr(result, "error_type", None) or (
+        "process_absent" if absent else "query_failed" if result.returncode else "invalid_query_payload")
+    native = native_pid_probe(pid)
+    state = native.get("state", "unknown")
+    # Contradictory independent observations are never silently called healthy.
+    if absent and state != "absent":
+        state = "conflict" if state == "alive" else "unknown"
+    return dict(native, state=state, source="native_fallback", query_error_type=error_type)
 
 
 def is_pid_alive(pid_text):
+    state = probe_pid(pid_text).get("state")
+    return True if state == "alive" else False if state == "absent" else None
+
+
+def validate_pid_evidence(merged_state):
+    """One uncertain cycle needs independent fresh evidence; never grace absence."""
+    probe = merged_state.get("pid_probe")
+    if not isinstance(probe, dict):  # Compatibility with callers supplying runtime fixtures.
+        return
+    pid_text = merged_state.get("pid_file")
+    current = now()
+    state = probe.get("state", "unknown")
+    health = merged_state.get("health") or {}
+    if state != "alive":
+        merged_state["server_listener_pid"] = listener_pid(SERVER_PORT)
+        latest = load_json(HEALTH_STATUS_FILE)
+        health = latest if isinstance(latest, dict) else {}
+        merged_state["app_log_age_min"] = file_age_minutes(Path(merged_state["app_log_path"])) if merged_state.get("app_log_path") else merged_state.get("app_log_age_min")
+    listener = merged_state.get("server_listener_pid")
+    heartbeat = parse_iso(health.get("timestamp"))
+    previous = load_json(PID_PROBE_STATE_FILE)
+    previous = previous if isinstance(previous, dict) else {}
     try:
-        pid = int(str(pid_text).strip())
-    except Exception:
-        return False
-    result = run_command(
-        ["powershell", "-NoProfile", "-Command", f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"]
-    )
-    return result.returncode == 0
+        unknown_count = (int(previous.get("unknown_count") or 0) if previous.get("pid") == pid_text else 0)
+    except (TypeError, ValueError):
+        unknown_count = 1  # Corrupt persistence must not grant fresh grace repeatedly.
+    failure = None
+    evidence = state
+    started = parse_iso(probe.get("started_at"))
+    file_time = merged_state.get("pid_file_mtime")
+    if state == "alive":
+        name = str(probe.get("name") or "").lower()
+        previous_started = parse_iso(previous.get("started_at"))
+        same_pid_file = previous.get("pid") == pid_text and previous.get("pid_file_mtime") == (file_time.isoformat() if file_time else None)
+        if (probe.get("pid") != int(pid_text) or name not in {"python", "pythonw"}
+                or not started or not file_time or started > file_time + timedelta(seconds=2)
+                or (started - current).total_seconds() > CLOCK_SKEW_SEC
+                or (listener is not None and str(listener) != pid_text)
+                or (health.get("pid") is not None and str(health.get("pid")) != pid_text)
+                or (same_pid_file and previous_started and abs((started - previous_started).total_seconds()) > 2)):
+            failure = f"run_server.pid identity conflict: pid={pid_text}"
+        unknown_count = 0
+    elif state == "absent":
+        failure = (f"run_server.pid probe conflict: pid={pid_text}" if str(listener) == pid_text
+                   else f"run_server.pid stale: pid={pid_text}")
+        unknown_count = 0
+    elif state == "conflict":
+        failure = f"run_server.pid probe conflict: pid={pid_text}"
+        unknown_count = 0
+    else:
+        unknown_count += 1
+        age = (current - heartbeat).total_seconds() if heartbeat else None
+        app_age = merged_state.get("app_log_age_min")
+        coherent = (str(listener) == pid_text and str(health.get("pid")) == pid_text
+                    and health.get("running") is True and age is not None and -CLOCK_SKEW_SEC <= age <= 120
+                    and app_age is not None and -1 <= app_age <= 2
+                    and file_time is not None and heartbeat >= file_time)
+        if coherent and unknown_count == 1:
+            evidence = "uncertain_with_fresh_heartbeat"
+        else:
+            failure = f"run_server.pid probe uncertain: pid={pid_text} count={unknown_count}"
+    merged_state["pid_alive"] = True if state == "alive" and not failure else False if state == "absent" else None
+    merged_state["pid_failure"] = failure
+    merged_state["pid_evidence"] = evidence
+    # Only safe metadata, never command stdout/stderr, image paths or arguments.
+    safe = {"pid": pid_text, "state": state, "source": probe.get("source"), "checked_at": current.isoformat(),
+            "query_error_type": probe.get("query_error_type"), "error_type": probe.get("error_type"),
+            "unknown_count": unknown_count, "started_at": probe.get("started_at") or previous.get("started_at"),
+            "pid_file_mtime": file_time.isoformat() if file_time else None, "evidence": evidence}
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=PID_PROBE_STATE_FILE.parent,
+                                         prefix=".pid-probe-", suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(safe, handle, indent=2)
+        os.replace(temporary, PID_PROBE_STATE_FILE)
+    except OSError:
+        merged_state["pid_failure"] = "run_server.pid probe state persistence failed"
+        safe["error_type"] = "state_persistence_error"
+    finally:
+        if temporary and temporary.exists():
+            temporary.unlink()
+    if state != "alive" or probe.get("query_error_type") or failure:
+        append_log("PID probe: " + json.dumps(safe, ensure_ascii=True))
 
 
 def listener_pid(port):
@@ -442,7 +602,8 @@ def collect_runtime_state():
     today = current.strftime("%Y%m%d")
     app_log = LOGS_DIR / f"app_{today}.json"
     pid_text = read_text(PID_FILE)
-    pid_alive = is_pid_alive(pid_text) if pid_text else False
+    pid_probe = probe_pid(pid_text) if pid_text else {"state": "absent", "source": "pid_file_missing"}
+    pid_alive = True if pid_probe.get("state") == "alive" else False if pid_probe.get("state") == "absent" else None
     health = load_json(HEALTH_STATUS_FILE)
     health = dict(health) if isinstance(health, dict) else {}
     extensions = load_json(WATCHDOG_HEALTH_EXTENSIONS_FILE)
@@ -457,6 +618,8 @@ def collect_runtime_state():
         "app_log_age_min": file_age_minutes(app_log) if app_log.exists() else None,
         "pid_file": pid_text,
         "pid_alive": pid_alive,
+        "pid_probe": pid_probe,
+        "pid_file_mtime": datetime.fromtimestamp(PID_FILE.stat().st_mtime) if PID_FILE.exists() else None,
         "server_listener_pid": listener_pid(SERVER_PORT),
         "edge_listener_pid": listener_pid(EDGE_PORT),
         "lock_file": read_text(LOCK_FILE),
@@ -560,7 +723,10 @@ def collect_failures_from_merged_state(merged_state):
 
     if not pid_text:
         failures.append("run_server.pid missing")
-    elif not merged_state.get("pid_alive"):
+    elif "pid_failure" in merged_state:
+        if merged_state["pid_failure"]:
+            failures.append(merged_state["pid_failure"])
+    elif merged_state.get("pid_alive") is False:
         failures.append(f"run_server.pid stale: pid={pid_text}")
 
     if not server_listener:
@@ -570,11 +736,12 @@ def collect_failures_from_merged_state(merged_state):
         failures.append(f"half-alive state: Edge port {EDGE_PORT} pid={edge_listener}, server port {SERVER_PORT} down")
 
     lock_text = merged_state.get("lock_file")
-    lock_pid_alive = is_pid_alive(lock_text) if lock_text else False
+    lock_pid_alive = (merged_state.get("pid_alive") if lock_text == pid_text else
+                      is_pid_alive(lock_text) if lock_text else False)
     health_time = parse_iso(health.get("timestamp"))
     health_is_fresh = bool(health_time and merged_state["now_ts"] - health_time <= timedelta(minutes=HEALTH_STALE_MIN))
     app_log_is_fresh = bool(app_log_age is not None and app_log_age <= APP_LOG_STALE_MIN)
-    pid_problem = bool(pid_text and not merged_state.get("pid_alive"))
+    pid_problem = bool(pid_text and merged_state.get("pid_alive") is False)
     server_problem = not bool(server_listener)
     recovery_grace = recent_recovery_grace_state(merged_state["now_ts"])
 
@@ -582,7 +749,7 @@ def collect_failures_from_merged_state(merged_state):
     # Treat it as a failure only when another runtime signal also looks unhealthy.
     if (
         lock_text
-        and not lock_pid_alive
+        and lock_pid_alive is False
         and not recovery_grace["active"]
         and (pid_problem or server_problem or not app_log_is_fresh or not health_is_fresh)
     ):
@@ -895,6 +1062,7 @@ def main():
     update_timers(merged_state)
     persist_health_extensions(merged_state)
     refresh_upload_snapshot(merged_state)
+    validate_pid_evidence(merged_state)
     failures = collect_failures_from_merged_state(merged_state)
 
     # Probes may have started before closing time and finished afterwards.
@@ -905,6 +1073,9 @@ def main():
     context = {
         "pid_file": merged_state.get("pid_file"),
         "pid_alive": merged_state.get("pid_alive"),
+        "pid_probe_version": 2,
+        "pid_probe_source": merged_state.get("pid_probe", {}).get("source"),
+        "pid_evidence": merged_state.get("pid_evidence"),
         "server_listener_pid": merged_state.get("server_listener_pid"),
         "edge_listener_pid": merged_state.get("edge_listener_pid"),
         "app_log": merged_state.get("app_log_path"),
@@ -958,6 +1129,12 @@ def main():
     # Also revalidate when alerts are on cooldown: recovery must not use an old
     # upload failure. Runtime/browser failures remain independently actionable.
     refresh_upload_snapshot(merged_state)
+    if merged_state.get("pid_failure"):
+        # Reconfirm a negative/uncertain identity immediately before any alert
+        # or recovery, rather than reusing the pre-browser process query.
+        merged_state["pid_probe"] = probe_pid(merged_state.get("pid_file"))
+        merged_state["server_listener_pid"] = listener_pid(SERVER_PORT)
+        validate_pid_evidence(merged_state)
     failures = collect_failures_from_merged_state(merged_state)
     if not failures:
         append_log("OK: latest state cleared failures before alert")
