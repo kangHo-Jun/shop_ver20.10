@@ -1144,6 +1144,14 @@ def main():
     context["health_status"] = merged_state.get("health", {}).get("status")
     context["remaining_ready_count"] = merged_state.get("remaining_ready_count")
     decision = decide_recovery_action(merged_state, failures, block_force_restart, block_reason)
+    attach_prefixes = (
+        "edge Selenium attach failed on port ",
+        "edge attach probe found no usable Youngrim tab:",
+    )
+    if (all(item.startswith(attach_prefixes) for item in failures)
+            and merged_state.get("browser_consecutive_attach_failures", 0) < 2):
+        append_log("alert_suppressed=first_attach_failure awaiting_next_check")
+        return 2
     if should_alert:
         ok, response = send_alert(message[:1500])
         append_log(f"alert_sent={ok} response={response[:500]}")
