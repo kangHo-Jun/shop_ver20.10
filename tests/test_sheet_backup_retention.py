@@ -12,7 +12,7 @@ class BackupRetentionTests(unittest.TestCase):
         sheets = {}
         for sheet_id, name in enumerate((hub.SHEET3_NAME, hub.SHEET4_NAME)):
             sheet = Mock(id=sheet_id)
-            sheet.get.return_value = dates
+            sheet.get.return_value = [['completed_at']] + dates
             sheets[name] = sheet
         hub._worksheet = Mock(side_effect=sheets.__getitem__)
         return hub
@@ -54,3 +54,10 @@ class BackupRetentionTests(unittest.TestCase):
         hub = self.make_hub([['2020-01-01 7:13:51']])
         hub.prune_old_backups()
         hub._spreadsheet.batch_update.assert_called_once()
+
+    def test_header_only_sheet(self):
+        hub = self.make_hub([])
+        hub.prune_old_backups()
+        hub._spreadsheet.batch_update.assert_not_called()
+        hub._worksheet('Sheet3').get.assert_called_once_with(
+            'A:A', value_render_option='FORMATTED_VALUE')

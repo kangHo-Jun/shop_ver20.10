@@ -390,7 +390,7 @@ class GoogleSheetHub:
         requests = []
         for name in (self.SHEET3_NAME, self.SHEET4_NAME):
             worksheet = self._worksheet(name)
-            dates = worksheet.get("A2:A", value_render_option="FORMATTED_VALUE")
+            dates = worksheet.get("A:A", value_render_option="FORMATTED_VALUE")[1:]
             ranges = []
             start = None
             for index, row in enumerate(dates, start=1):
