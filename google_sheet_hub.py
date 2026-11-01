@@ -57,6 +57,7 @@ class GoogleSheetHub:
         self._spreadsheet = None
         self._worksheets = {}
         self._lock = threading.RLock()
+        self._backup_retention_date = None
 
     def _build_machine_id(self):
         try:
@@ -382,8 +383,44 @@ class GoogleSheetHub:
             "skipped_duplicate": False,
         }
 
+    def prune_old_backups(self):
+        today = datetime.date.today()
+        if self._backup_retention_date == today:
+            return
+        requests = []
+        for name in (self.SHEET3_NAME, self.SHEET4_NAME):
+            worksheet = self._worksheet(name)
+            dates = worksheet.get("A2:A", value_render_option="FORMATTED_VALUE")
+            ranges = []
+            start = None
+            for index, row in enumerate(dates, start=1):
+                value = str(row[0]).strip() if row else ""
+                try:
+                    expired = datetime.date.fromisoformat(value[:10]) < today
+                except ValueError:
+                    expired = False
+                if expired and start is None:
+                    start = index
+                if not expired and start is not None:
+                    ranges.append((start, index))
+                    start = None
+            if start is not None:
+                ranges.append((start, len(dates) + 1))
+            for start, end in reversed(ranges):
+                requests.append({"deleteDimension": {"range": {
+                    "sheetId": worksheet.id, "dimension": "ROWS",
+                    "startIndex": start, "endIndex": end,
+                }}})
+        if requests:
+            self._spreadsheet.batch_update({"requests": requests})
+            self._worksheets.pop(self.SHEET3_NAME, None)
+            self._worksheets.pop(self.SHEET4_NAME, None)
+            logger.info("[SheetHub] Removed previous-day backup rows from Sheet3/Sheet4")
+        self._backup_retention_date = today
+
     def complete(self, force_clear=False):
         self.connect()
+        self.prune_old_backups()
         status = self.get_status()
         meta = self._sheet1_meta()
         sheet1_rows = self._sheet1_data_rows()
