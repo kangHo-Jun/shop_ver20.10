@@ -322,6 +322,7 @@ class GoogleSheetHub:
 
     def stage_and_copy(self, doc_type, rows, file_names):
         self.connect()
+        self.prune_old_backups()
         status = self.get_status()
         if status["locked"] and not status["locked_by_me"]:
             raise RuntimeError(f"다른 처리자가 사용 중입니다: {status['processor']}")
@@ -407,10 +408,15 @@ class GoogleSheetHub:
             if start is not None:
                 ranges.append((start, len(dates) + 1))
             for start, end in reversed(ranges):
-                requests.append({"deleteDimension": {"range": {
-                    "sheetId": worksheet.id, "dimension": "ROWS",
-                    "startIndex": start, "endIndex": end,
-                }}})
+                requests.append({"repeatCell": {"range": {
+                    "sheetId": worksheet.id,
+                    "startRowIndex": end - 1, "endRowIndex": end,
+                }, "cell": {}, "fields": "userEnteredValue"}})
+                if end - start > 1:
+                    requests.append({"deleteDimension": {"range": {
+                        "sheetId": worksheet.id, "dimension": "ROWS",
+                        "startIndex": start, "endIndex": end - 1,
+                    }}})
         if requests:
             self._spreadsheet.batch_update({"requests": requests})
             self._worksheets.pop(self.SHEET3_NAME, None)
@@ -421,7 +427,6 @@ class GoogleSheetHub:
     def complete(self, force_clear=False):
         self.connect()
         self.prune_old_backups()
-        status = self.get_status()
         meta = self._sheet1_meta()
         sheet1_rows = self._sheet1_data_rows()
         sheet2_rows = self._sheet2_data_rows()
