@@ -3,6 +3,8 @@ import json
 import re
 import sys
 import time
+from urllib.request import urlopen
+from urllib.parse import urlsplit
 from pathlib import Path
 
 from selenium import webdriver
@@ -11,44 +13,105 @@ from selenium.webdriver.edge.options import Options as EdgeOptions
 from selenium.webdriver.edge.service import Service as EdgeService
 
 
-def _find_local_msedgedriver():
+def _find_local_msedgedriver(build):
     cache_root = Path.home() / ".cache" / "selenium" / "msedgedriver" / "win64"
     if not cache_root.exists():
         return None
 
-    candidates = sorted(cache_root.glob("*/msedgedriver.exe"))
+    candidates = [p for p in cache_root.glob(f"{build}.*/msedgedriver.exe")
+                  if p.parent.name.rpartition(".")[2].isdigit()]
     if not candidates:
         return None
-    return candidates[-1]
+    return max(candidates, key=lambda p: int(p.parent.name.rpartition(".")[2]))
 
 
-def _create_driver(options):
+class StageTimer:
+    def __init__(self, path=None):
+        self.path = path
+        self.stage = None
+
+    def start(self, stage):
+        self.finish()
+        self.stage = stage
+        self.started = time.monotonic()
+        self.record("started")
+
+    def record(self, status):
+        if self.path:
+            with self.path.open("a", encoding="utf-8") as stream:
+                print(json.dumps(dict(stage=self.stage, status=status, started=self.started,
+                                      seconds=round(time.monotonic() - self.started, 3))), file=stream)
+
+    def finish(self, status="finished"):
+        if self.stage:
+            self.record(status)
+            self.stage = None
+
+
+class ProbeService(EdgeService):
+    def start(self):
+        super().start()
+        self.timer.start("edge_connect")
+
+
+def _create_driver(options, timer):
+    def connect(path=None):
+        timer.start("driver_start")
+        try:
+            service = ProbeService(executable_path=path)
+            service.timer = timer
+            driver = webdriver.Edge(service=service, options=options)
+        except Exception:
+            timer.finish("failed")
+            raise
+        timer.finish()
+        return driver
+
+    address = options.experimental_options["debuggerAddress"]
+    timer.start("edge_devtools")
     try:
-        return webdriver.Edge(options=options)
-    except Exception as exc:
-        local_driver = _find_local_msedgedriver()
-        if not local_driver:
-            raise exc
+        with urlopen(f"http://{address}/json/version", timeout=3) as response:
+            browser = json.load(response).get("Browser", "")
+    except Exception:
+        timer.finish("failed")
+        raise
+    timer.finish()
+    version = re.search(r"/(\d+\.\d+\.\d+)\.\d+$", browser)
+    cached = _find_local_msedgedriver(version[1]) if version else None
+    if cached:
+        try:
+            return connect(str(cached))
+        except Exception:
+            pass
+    return connect()
 
-        service = EdgeService(executable_path=str(local_driver))
-        return webdriver.Edge(service=service, options=options)
+
+def select_youngrim_tab(driver, port):
+    """Select the OMS page without activating Edge's internal or worker targets."""
+    with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as response:
+        targets = json.load(response)
+    for target in targets:
+        if not isinstance(target, dict) or target.get("type") != "page":
+            continue
+        url = urlsplit(target.get("url", ""))
+        if url.hostname == "door.yl.co.kr" and url.path.startswith("/oms/"):
+            try:
+                driver.switch_to.window(target["id"])
+                return True
+            except NoSuchWindowException:
+                continue
+    return False
 
 
-def _strip_html(text):
-    no_script = re.sub(r"(?is)<(script|style).*?>.*?</\\1>", " ", text)
-    no_tags = re.sub(r"(?s)<[^>]+>", " ", no_script)
-    collapsed = re.sub(r"\\s+", " ", no_tags).strip()
-    return collapsed
-
-
-def probe_details(port, timeout_sec, require_youngrim):
+def probe_details(port, timeout_sec, require_youngrim, timer=None):
+    timer = timer or StageTimer()
     last_error = None
     driver = None
     for debugger_host in ("127.0.0.1", "localhost", "[::1]"):
         options = EdgeOptions()
         options.add_experimental_option("debuggerAddress", f"{debugger_host}:{port}")
         try:
-            driver = _create_driver(options)
+            driver = _create_driver(options, timer)
             break
         except Exception as exc:
             last_error = exc
@@ -57,10 +120,12 @@ def probe_details(port, timeout_sec, require_youngrim):
         raise last_error
 
     try:
+        timer.start("youngrim_tab_check")
+        selected = require_youngrim and select_youngrim_tab(driver, port)
         driver.set_page_load_timeout(timeout_sec)
         driver.set_script_timeout(timeout_sec)
 
-        if require_youngrim:
+        if require_youngrim and not selected:
             for handle in driver.window_handles:
                 try:
                     driver.switch_to.window(handle)
@@ -71,10 +136,12 @@ def probe_details(port, timeout_sec, require_youngrim):
 
         current_url = str(driver.current_url or "")
         title = str(driver.title or "")
-        page_source = str(driver.page_source or "")
-        page_text_excerpt = _strip_html(page_source)[:2000]
+        page_text_excerpt = driver.execute_script(
+            "return (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 2000)"
+        )
 
         if require_youngrim and "door.yl.co.kr/oms/" not in current_url:
+            timer.finish("failed")
             return {
                 "ok": False,
                 "error_type": "youngrim_tab_not_found",
@@ -92,7 +159,11 @@ def probe_details(port, timeout_sec, require_youngrim):
             "title": title or None,
             "page_text_excerpt": page_text_excerpt,
         }
+    except Exception:
+        timer.finish("failed")
+        raise
     finally:
+        timer.finish()
         try:
             driver.quit()
         except Exception:
@@ -112,6 +183,7 @@ def main():
     parser.add_argument("--sleep-sec", type=float, default=2.0)
     parser.add_argument("--require-youngrim", action="store_true")
     parser.add_argument("--dump-json", action="store_true")
+    parser.add_argument("--timing-log", type=Path)
     args = parser.parse_args()
 
     retries = max(1, args.retries)
@@ -120,7 +192,7 @@ def main():
 
     for attempt in range(1, retries + 1):
         try:
-            payload = probe_details(args.port, args.timeout_sec, args.require_youngrim)
+            payload = probe_details(args.port, args.timeout_sec, args.require_youngrim, StageTimer(args.timing_log))
             payload["attempt"] = attempt
             last_payload = payload
             if payload["ok"]:

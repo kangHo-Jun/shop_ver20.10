@@ -1,8 +1,9 @@
 import contextlib
 import io
+import json
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,20 +31,34 @@ class AttachAlertTests(unittest.TestCase):
             stack.enter_context(patch("sys.argv", ["watchdog_check.py"]))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
-            for connected, extra_failure, expected_mails in (
-                (False, False, 0),
-                (True, False, 0),
-                (False, False, 0),
-                (False, False, 1),
-                (True, False, 1),
-                (False, True, 2),
+            log = Path(directory) / "app.json"
+            now = datetime(2026, 12, 2, 6, 5)
+            for server, edge, connected, query, extra_failure, expected_mails in (
+                ("1", "2", False, None, False, 0),
+                ("3", "2", False, None, False, 0),
+                ("3", "4", False, None, False, 0),
+                ("3", "4", False, "estimate", False, 0),
+                ("3", "4", False, "ledger", False, 0),
+                ("3", "4", False, None, False, 1),
+                ("3", "4", True, None, False, 1),
+                ("3", "4", False, None, False, 1),
+                ("3", "4", False, None, True, 2),
             ):
+                if query:
+                    rows = 0 if query == "estimate" else 10
+                    message = (f"[Download] {rows} actionable rows found "
+                               f"(http://door.yl.co.kr/oms/{query}_list.jsp) filters={{'start_date': '2026-12-01'}}")
+                    with log.open("a", encoding="utf-8") as stream:
+                        print(json.dumps({"timestamp": now.isoformat(), "message": message,
+                                          "func": "_download_from_page_impl"}), file=stream)
+                now += timedelta(minutes=2)
                 state = {
-                    "now_ts": datetime(2026, 10, 14, 15, 10),
+                    "now_ts": now,
+                    "app_log_path": str(log),
                     "health": watchdog.load_json(extensions) or {},
                     "browser_attach_ok": connected,
-                    "server_listener_pid": "1",
-                    "edge_listener_pid": "2",
+                    "server_listener_pid": server,
+                    "edge_listener_pid": edge,
                 }
                 failures = [] if connected else ["edge Selenium attach failed on port 9333: timeout"]
                 if extra_failure:
@@ -54,6 +69,7 @@ class AttachAlertTests(unittest.TestCase):
                 self.assertEqual(mail.call_count, expected_mails)
                 self.assertEqual(web.call_count, expected_mails)
                 self.assertEqual(saved.call_count, expected_mails)
+                now += timedelta(minutes=3)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import unittest
+import io
 import json
 import subprocess
 import datetime
@@ -47,6 +48,9 @@ class _Driver:
     def set_script_timeout(self, timeout):
         pass
 
+    def execute_script(self, script):
+        return "정상"
+
     def quit(self):
         pass
 
@@ -64,6 +68,61 @@ class _DriverWithUnreadableTarget(_Driver):
 
 
 class EdgeAttachProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(edge_attach_probe, "urlopen",
+                                       side_effect=lambda *a, **kw: io.BytesIO(b'{"Browser":"Edg/158.0.4370.61"}')))
+
+    def test_uses_matching_cached_driver_before_discovery(self):
+        with patch.object(edge_attach_probe, "_find_local_msedgedriver", return_value="matched.exe") as find, \
+             patch.object(edge_attach_probe.webdriver, "Edge", return_value=_Driver()) as create:
+            self.assertTrue(edge_attach_probe.probe_details(9333, 10, True)["ok"])
+        find.assert_called_once_with("158.0.4370")
+        self.assertEqual(create.call_args.kwargs["service"].path, "matched.exe")
+
+    def test_selects_oms_page_with_internal_target_present(self):
+        driver = _Driver()
+        targets = [
+            {"id": "newtab", "type": "other", "url": "edge://newtab/"},
+            {"id": "worker", "type": "worker", "url": "http://door.yl.co.kr/oms/worker.js"},
+            {"id": "youngrim", "type": "page", "url": "http://door.yl.co.kr/oms/main.jsp"},
+        ]
+        with patch.object(edge_attach_probe, "urlopen", return_value=io.BytesIO(json.dumps(targets).encode())):
+            self.assertTrue(edge_attach_probe.select_youngrim_tab(driver, 9333))
+        self.assertEqual(driver.active_handle, "youngrim")
+
+    def test_watchdog_logs_completed_and_interrupted_stages(self):
+        def interrupt(command, timeout_sec):
+            trace = Path(command[command.index("--timing-log") + 1])
+            timer = edge_attach_probe.StageTimer(trace)
+            timer.start("driver_start")
+            timer.start("edge_connect")
+            result = subprocess.CompletedProcess(command, 1, "", "deadline")
+            result.error_type = "timeout"
+            return result
+
+        with patch.object(watchdog_check, "run_command", side_effect=interrupt), \
+             patch.object(watchdog_check, "append_log") as log:
+            result = watchdog_check.check_approval_status_via_attach()
+        self.assertFalse(result["attach_ok"])
+        lines = [call.args[0] for call in log.call_args_list]
+        self.assertRegex(lines[0], r"driver_start status=finished seconds=\d+\.\d{3}")
+        self.assertRegex(lines[1], r"edge_connect status=timeout seconds=\d+\.\d{3}")
+
+    def test_mail_uses_latest_success_for_each_kind(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(watchdog_check, "LOGS_DIR", Path(directory)), \
+             patch.object(watchdog_check, "run_command", return_value=subprocess.CompletedProcess([], 0, "", "")) as send:
+            for day, kind in ((7, "ledger"), (8, "estimate")):
+                record = dict(timestamp=f"2026-12-{day:02}T06:12:34", func="_download_from_page_impl",
+                              message=f"[Download] 1 actionable rows found (http://door.yl.co.kr/oms/{kind}_list.jsp) filters={{}}")
+                (Path(directory) / f"app_202612{day:02}.json").write_text(json.dumps(record), encoding="utf-8")
+            watchdog_check.send_email_alert("timeout", ["timeout"], {
+                "browser_consecutive_attach_failures": 2, "now_ts": datetime.datetime(2026, 12, 8, 7)})
+            body = send.call_args.args[0][-1]
+            self.assertIn("연속 실패 횟수: 2회", body)
+            self.assertIn("원장 조회 완료: 2026-12-07 06:12:34", body)
+            self.assertIn("견적 조회 완료: 2026-12-08 06:12:34", body)
+
     def test_finds_youngrim_tab_when_webdriver_initially_selects_new_tab(self):
         with patch("edge_attach_probe.webdriver.Edge", return_value=_Driver()):
             result = edge_attach_probe.probe_details(9333, 10, require_youngrim=True)

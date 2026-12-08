@@ -52,6 +52,7 @@ if defined SERVER_LISTENER_PID (
 )
 
 :after_server_fallback
+if exist "%~dp0ego.enabled" goto :done
 
 if exist "%EDGE_PID_FILE%" (
     set "EDGE_PID="

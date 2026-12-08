@@ -6,6 +6,13 @@ cd /d "%~dp0"
 ".\.venv\Scripts\python.exe" operating_schedule.py
 if errorlevel 1 exit /b 0
 
+if exist "%~dp0ego.enabled" (
+    call "%~dp0STOP_SCHEDULED.bat"
+    if errorlevel 1 exit /b 1
+    call "%~dp0START_SCHEDULED.bat"
+    exit /b !errorlevel!
+)
+
 if not exist logs mkdir logs
 
 for /f %%I in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd"') do set "LOG_DATE=%%I"

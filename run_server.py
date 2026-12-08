@@ -35,6 +35,8 @@ import local_file_processor
 from selenium import webdriver
 from selenium.webdriver.edge.options import Options as EdgeOptions
 from selenium.webdriver.edge.service import Service as EdgeService
+from edge_attach_probe import select_youngrim_tab
+import ego_oms
 from bs4 import BeautifulSoup
 from urllib.parse import urlparse, parse_qs, urljoin, urlunparse, urlencode
 
@@ -69,7 +71,8 @@ def _write_health_status(status, **extra):
         "timestamp": datetime.now().isoformat(),
         "pid": os.getpid(),
         "lock_port": SINGLE_INSTANCE_PORT,
-        "edge_port": config.BROWSER_DEBUG_PORT,
+        "browser_backend": "ego" if ego_oms.ENABLED else "edge",
+        "edge_port": None if ego_oms.ENABLED else config.BROWSER_DEBUG_PORT,
         "running": running,
         "last_cycle_completed_at": last_cycle_completed_at,
     }
@@ -247,7 +250,8 @@ def acquire_single_instance_lock():
         return False
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     try:
         sock.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
         sock.listen(1)
@@ -312,6 +316,12 @@ def _build_history_key(order_no, key_suffix, younglim_gubun):
 # ?????? ????????щⅨ???? ??????????????????????????????????????????????????????????????????????????????????????????????
 def connect_browser():
     global driver
+    if ego_oms.ENABLED:
+        browser = ego_oms.EgoBrowser()
+        browser.get(config.YOUNGRIM_URL)
+        driver = browser
+        logger.info("[Browser] Ego Lite connected to Youngrim OMS")
+        return
     port = config.BROWSER_DEBUG_PORT
 
     def _port_is_open():
@@ -339,6 +349,7 @@ def connect_browser():
     options = EdgeOptions()
     options.add_experimental_option("debuggerAddress", f"127.0.0.1:{port}")
     driver = _create_edge_driver(options)
+    select_youngrim_tab(driver, port)
     _record_edge_pid_from_listener(port)
     logger.info("[Browser] Edge connected on port %s", port)
 

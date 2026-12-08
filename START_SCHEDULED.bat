@@ -64,7 +64,11 @@ if not defined SERVER_LISTENER_PID (
     )
 )
 
-call :ensure_edge
+if exist "%~dp0ego.enabled" (
+    ".\.venv\Scripts\python.exe" ego_oms.py --start >> "%LOG_FILE%" 2>&1
+) else (
+    call :ensure_edge
+)
 if errorlevel 1 exit /b 1
 
 if defined SERVER_LISTENER_PID goto :done

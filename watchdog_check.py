@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from operating_schedule import is_operating_time
+import ego_oms
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -80,6 +82,7 @@ HEALTH_EXTENSION_FIELDS = (
     "browser_last_attach_ok_at",
     "browser_last_attach_fail_at",
     "browser_consecutive_attach_failures",
+    "attach_listener_pids",
     "browser_login_state",
     "browser_approval_state",
     "browser_last_probe_url",
@@ -116,6 +119,16 @@ def iso_or_none(dt):
 
 def run_command(args, timeout_sec=10):
     try:
+        if str(ATTACH_PROBE_SCRIPT) in args:
+            # A driver descendant can retain inherited pipe handles on Windows.
+            # Files let the parent collect output without waiting for pipe EOF.
+            with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+                proc = subprocess.run(args, stdout=out, stderr=err, timeout=timeout_sec, check=False)
+                out.seek(0)
+                err.seek(0)
+                return subprocess.CompletedProcess(args, proc.returncode,
+                                                   out.read().decode("utf-8", "replace"),
+                                                   err.read().decode("utf-8", "replace"))
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout_sec, check=False)
     except Exception as exc:
         result = subprocess.CompletedProcess(args, 1, "", str(exc))
@@ -510,6 +523,7 @@ def check_approval_status_via_attach(port=EDGE_PORT, require_youngrim=True, time
 
     command = [
         sys.executable,
+        "-X", "utf8",
         str(ATTACH_PROBE_SCRIPT),
         "--port",
         str(port),
@@ -523,7 +537,31 @@ def check_approval_status_via_attach(port=EDGE_PORT, require_youngrim=True, time
     if require_youngrim:
         command.append("--require-youngrim")
     command.append("--dump-json")
-    result = run_command(command, timeout_sec=timeout_sec)
+    with tempfile.TemporaryDirectory() as directory:
+        trace = Path(directory) / "stages.jsonl"
+        command.extend(["--timing-log", str(trace)])
+        launched = time.monotonic()
+        result = run_command(command, timeout_sec=timeout_sec)
+        stopped = time.monotonic()
+        if getattr(result, "error_type", None) == "timeout":
+            # Keep the alert signature independent of the per-run trace filename.
+            result.stderr = f"Edge attach probe timed out after {timeout_sec} seconds"
+            stopped = min(stopped, launched + timeout_sec)
+        pending = None
+        lines = read_text(trace).splitlines()
+        if not lines and getattr(result, "error_type", None) == "timeout":
+            append_log(f"attach_stage=probe_startup status=timeout seconds={timeout_sec:.3f}")
+        for line in lines:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue  # The child can be stopped during its final write.
+            pending = event if event["status"] == "started" else None
+            if pending is None:
+                append_log(f"attach_stage={event['stage']} status={event['status']} seconds={event['seconds']:.3f}")
+        if pending:
+            reason = getattr(result, "error_type", "interrupted")
+            append_log(f"attach_stage={pending['stage']} status={reason} seconds={stopped - pending['started']:.3f}")
     try:
         payload = json.loads((result.stdout or "").strip())
     except Exception as exc:
@@ -609,6 +647,9 @@ def collect_runtime_state():
     extensions = load_json(WATCHDOG_HEALTH_EXTENSIONS_FILE)
     if isinstance(extensions, dict):
         health.update({key: extensions[key] for key in HEALTH_EXTENSION_FIELDS if key in extensions})
+    backend = "ego" if ego_oms.ENABLED else "edge"
+    if pid_alive and str(health.get("pid")) == str(pid_text):
+        backend = health.get("browser_backend", "edge")
     return {
         "now_ts": current,
         "today": today,
@@ -621,7 +662,8 @@ def collect_runtime_state():
         "pid_probe": pid_probe,
         "pid_file_mtime": datetime.fromtimestamp(PID_FILE.stat().st_mtime) if PID_FILE.exists() else None,
         "server_listener_pid": listener_pid(SERVER_PORT),
-        "edge_listener_pid": listener_pid(EDGE_PORT),
+        "browser_backend": backend,
+        "edge_listener_pid": None if backend == "ego" else listener_pid(EDGE_PORT),
         "lock_file": read_text(LOCK_FILE),
         "health": health,
         "in_recovery_window": is_recovery_window(current),
@@ -650,6 +692,40 @@ def merge_runtime_and_browser_state(runtime_state, browser_probe, login_state, a
     return merged
 
 
+def latest_list_queries(log_path, since, until):
+    latest = {}
+    if not log_path:
+        return latest
+    try:
+        with Path(log_path).open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if " actionable rows found (" not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                stamp = parse_iso(record.get("timestamp"))
+                if not stamp or not since < stamp <= until:
+                    continue
+                match = re.match(
+                    r"^\[Download\] (\d+) actionable rows found "
+                    r"\(https?://door\.yl\.co\.kr/oms/(estimate|ledger)_list\.jsp(?:\?[^)]*)?\) filters=(.*)$",
+                    record.get("message", ""),
+                )
+                if record.get("func") == "_download_from_page_impl" and match:
+                    # An empty list is valid when the OMS date filter was rendered.
+                    if int(match[1]) or re.search(r"'start_date': '\d{4}-\d{2}-\d{2}'", match[3]):
+                        latest[match[2]] = max(stamp, latest.get(match[2], stamp))
+    except OSError:
+        pass
+    return latest
+
+
+def list_query_succeeded_since(log_path, since, until):
+    return bool(since and latest_list_queries(log_path, since, until))
+
+
 def update_timers(merged_state):
     previous = merged_state.get("health") if isinstance(merged_state.get("health"), dict) else {}
     current = merged_state["now_ts"]
@@ -658,6 +734,10 @@ def update_timers(merged_state):
     previous_half_alive_since = parse_iso(previous.get("half_alive_since"))
     previous_attach_failures = int(previous.get("browser_consecutive_attach_failures") or 0)
     previous_attach_ok = previous.get("browser_attach_ok")
+    listener_pids = [merged_state.get("server_listener_pid"), merged_state.get("edge_listener_pid")]
+    if merged_state.get("browser_backend") == "ego":
+        listener_pids = [merged_state.get("server_listener_pid"), "ego", merged_state.get("ego_pid")]
+    merged_state["attach_listener_pids"] = listener_pids
 
     if merged_state.get("server_listener_pid"):
         server_down_since = None
@@ -674,7 +754,9 @@ def update_timers(merged_state):
         last_attach_ok_at = current
         last_attach_fail_at = parse_iso(previous.get("browser_last_attach_fail_at"))
     else:
-        if previous_attach_ok is False:
+        if (previous_attach_ok is False and previous.get("attach_listener_pids") == listener_pids
+                and not list_query_succeeded_since(merged_state.get("app_log_path"),
+                                                   parse_iso(previous.get("browser_last_attach_fail_at")), current)):
             attach_failures = previous_attach_failures + 1
         else:
             attach_failures = 1
@@ -701,6 +783,7 @@ def persist_health_extensions(merged_state):
             "browser_last_attach_ok_at": iso_or_none(merged_state.get("browser_last_attach_ok_at")),
             "browser_last_attach_fail_at": iso_or_none(merged_state.get("browser_last_attach_fail_at")),
             "browser_consecutive_attach_failures": merged_state.get("browser_consecutive_attach_failures"),
+            "attach_listener_pids": merged_state.get("attach_listener_pids"),
             "browser_login_state": merged_state.get("browser_login_state"),
             "browser_approval_state": "suspected" if merged_state.get("approval_required_suspected") else "clear",
             "browser_last_probe_url": merged_state.get("browser_last_probe_url"),
@@ -786,7 +869,9 @@ def collect_failures_from_merged_state(merged_state):
     if merged_state.get("approval_required_suspected"):
         failures.append("approval_required_suspected: possible new-device/admin approval page")
 
-    if edge_listener and not merged_state.get("browser_attach_ok"):
+    if merged_state.get("browser_backend") == "ego" and not merged_state.get("browser_attach_ok"):
+        failures.append(f"Ego Lite probe failed: {merged_state.get('browser_attach_error')}")
+    elif edge_listener and not merged_state.get("browser_attach_ok"):
         attach_error = str(merged_state.get("browser_attach_error") or "unknown attach failure")
         if merged_state.get("browser_attach_error_type") == "youngrim_tab_not_found":
             failures.append(f"edge attach probe found no usable Youngrim tab: {attach_error}")
@@ -838,6 +923,7 @@ def is_recoverable_failure(failures):
         "READY files stale",
         "upload not completed",
         "edge Selenium attach failed",
+        "Ego Lite probe failed",
     )
     return any(item.startswith(prefixes) for item in failures)
 
@@ -876,6 +962,11 @@ def decide_recovery_action(merged_state, failures, block_force_restart, block_re
         return {"action": "alert_only", "reason": "cooldown"}
     if block_force_restart:
         return {"action": "alert_only", "reason": block_reason}
+
+    if (merged_state.get("browser_backend") == "ego"
+            and merged_state.get("browser_consecutive_attach_failures", 0) >= 2
+            and not merged_state.get("browser_attach_ok")):
+        return {"action": "restart_server_only", "reason": "ensure_ego_started"}
 
     if merged_state.get("server_listener_pid") and merged_state.get("browser_attach_ok"):
         return {"action": "noop", "reason": "healthy"}
@@ -987,10 +1078,20 @@ def send_email_alert(message, failures, merged_state):
     if not ALERT_EMAIL_SCRIPT.exists():
         return False, f"missing {ALERT_EMAIL_SCRIPT.name}"
 
+    latest = {}
+    until = merged_state.get("now_ts") or now()
+    for path in sorted(LOGS_DIR.glob("app_????????.json"), reverse=True):
+        for kind, stamp in latest_list_queries(path, datetime.min, until).items():
+            latest.setdefault(kind, stamp.strftime("%Y-%m-%d %H:%M:%S"))
+        if len(latest) == 2:
+            break
     subject = "[Youngrim Automation] Abnormal state"
     body_lines = [
         "Watchdog abnormal-state decision",
         "",
+        f"{'Ego Lite' if merged_state.get('browser_backend') == 'ego' else 'Edge'} 연결 연속 실패 횟수: {merged_state.get('browser_consecutive_attach_failures', 0)}회",
+        f"마지막 원장 조회 완료: {latest.get('ledger', '기록 없음')}",
+        f"마지막 견적 조회 완료: {latest.get('estimate', '기록 없음')}",
         message,
         "",
         f"last_health_status={merged_state.get('health', {}).get('status')}",
@@ -1045,9 +1146,15 @@ def main():
         return 0
 
     runtime_state = collect_runtime_state()
-    browser_probe = probe_edge_devtools_state()
-    login_state = check_login_status(browser_probe)
-    approval_state = check_approval_status_via_attach(require_youngrim=True) if runtime_state.get("edge_listener_pid") else {
+    using_ego = runtime_state.get("browser_backend") == "ego"
+    browser_probe = {} if using_ego else probe_edge_devtools_state()
+    if using_ego:
+        approval_state = ego_oms.watchdog_probe()
+        runtime_state["ego_pid"] = ego_oms.browser_pid()
+        if approval_state.get("probe_url"):
+            browser_probe = {"devtools_ok": True, "youngrim_tabs": [{"url": approval_state["probe_url"]}]}
+    else:
+        approval_state = check_approval_status_via_attach(require_youngrim=True) if runtime_state.get("edge_listener_pid") else {
         "attach_ok": False,
         "approval_required_suspected": False,
         "login_required": False,
@@ -1058,6 +1165,7 @@ def main():
         "error": "port not listening",
     }
 
+    login_state = check_login_status(browser_probe)
     merged_state = merge_runtime_and_browser_state(runtime_state, browser_probe, login_state, approval_state)
     update_timers(merged_state)
     persist_health_extensions(merged_state)
@@ -1071,6 +1179,8 @@ def main():
         return 0
 
     context = {
+        "browser_backend": merged_state.get("browser_backend"),
+        "ego_pid": merged_state.get("ego_pid"),
         "pid_file": merged_state.get("pid_file"),
         "pid_alive": merged_state.get("pid_alive"),
         "pid_probe_version": 2,
@@ -1145,6 +1255,7 @@ def main():
     context["remaining_ready_count"] = merged_state.get("remaining_ready_count")
     decision = decide_recovery_action(merged_state, failures, block_force_restart, block_reason)
     attach_prefixes = (
+        "Ego Lite probe failed:",
         "edge Selenium attach failed on port ",
         "edge attach probe found no usable Youngrim tab:",
     )
