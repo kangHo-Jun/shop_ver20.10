@@ -54,3 +54,27 @@ def preserve_estimate(html: str, file_key: str, directory: Path) -> Path:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
     return path
+
+
+def publish_estimate(worksheet, quote: dict) -> bool:
+    """Append a complete version in one request. Repeating the same version is a no-op."""
+    key = quote["file_key"]
+    version = quote["source_sha256"]
+    numbers = [line["no"] for line in quote["lines"]]
+    if not numbers or any(not n for n in numbers) or len(set(numbers)) != len(numbers):
+        raise ValueError("견적 품목 행 번호 누락 또는 중복")
+    payload = [
+        [key, version, line["no"], json.dumps(line, ensure_ascii=False, sort_keys=True)]
+        for line in quote["lines"]
+    ]
+    metadata = {k: v for k, v in quote.items() if k != "lines"}
+    metadata["row_count"] = len(quote["lines"])
+    payload.append([key, version, "완료", json.dumps(metadata, ensure_ascii=False, sort_keys=True)])
+    existing = worksheet.get("A:D")
+    matching = [row for row in existing if len(row) >= 3 and row[0] == key and row[1] == version]
+    if matching:
+        if matching == payload:
+            return False
+        raise ValueError("견적접수에 불완전하거나 불일치하는 동일 버전이 있습니다")
+    worksheet.append_rows(payload, value_input_option="RAW")
+    return True

@@ -810,6 +810,7 @@ def auto_upload(doc_type="estimate"):
     doc_dir = config.DOWNLOADS_DIR / doc_type
     rows = []
     processed = []
+    estimates = []
 
     for key in ready_keys:
         html_file = doc_dir / f"{key}.html"
@@ -823,19 +824,22 @@ def auto_upload(doc_type="estimate"):
                 )
                 upload_rows = ledger_file_processor.map_ledger_to_estimate_schema(ledger_data or [])
             else:
-                estimate_source.preserve_estimate(
+                source_path = estimate_source.preserve_estimate(
                     html_content, key, config.DOWNLOADS_DIR.parent / "estimate_source"
                 )
+                quote = json.loads(source_path.read_text(encoding="utf-8"))
                 upload_rows = local_file_processor.process_html_content(
                     html_content, file_path_hint=html_file.name, target_type=doc_type
                 )
 
             if upload_rows:
-                if len(rows) + len(upload_rows) > MAX_ROWS_PER_UPLOAD:
+                if rows and len(rows) + len(upload_rows) > MAX_ROWS_PER_UPLOAD:
                     logger.info("[Upload] Reached MAX_ROWS_PER_UPLOAD=%s. Remaining files will be uploaded in the next batch.", MAX_ROWS_PER_UPLOAD)
                     break
                 rows.extend(upload_rows)
                 processed.append(key)
+                if doc_type == "estimate":
+                    estimates.append(quote)
         except Exception as e:
             logger.error("[Upload] Failed to process file %s: %s", key, e)
 
@@ -848,6 +852,10 @@ def auto_upload(doc_type="estimate"):
             upload_hub = get_ledger_sheet_hub()
             result = upload_hub.stage_and_copy(doc_type, rows, processed)
         else:
+            sheet_hub.connect()
+            intake = sheet_hub._worksheet("견적접수")
+            for quote in estimates:
+                estimate_source.publish_estimate(intake, quote)
             result = sheet_hub.stage_and_copy(doc_type, rows, processed)
         if result.get('row_count', 0) <= 0:
             for key in processed:

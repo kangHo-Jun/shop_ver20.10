@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from estimate_source import parse_estimate, preserve_estimate
+from estimate_source import parse_estimate, preserve_estimate, publish_estimate
 from local_file_processor import parse_html_table
 
 
@@ -43,3 +43,47 @@ def test_empty_document_and_failed_write_do_not_create_record(tmp_path):
         with pytest.raises(OSError):
             preserve_estimate(document(), "one", tmp_path)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_publish_full_quote_atomically_and_retry():
+    class Sheet:
+        rows = []
+
+        def get(self, _):
+            return self.rows[:]
+
+        def append_rows(self, rows, value_input_option):
+            assert value_input_option == "RAW"
+            self.rows += rows
+
+    sheet = Sheet()
+    quote = parse_estimate(document(), "one")
+    assert publish_estimate(sheet, quote)
+    assert len(sheet.rows) == 2 and sheet.rows[-1][2] == "완료"
+    assert not publish_estimate(sheet, quote)
+    sheet.rows[0][3] = "변조"
+    with pytest.raises(ValueError):
+        publish_estimate(sheet, quote)
+
+
+def test_large_quote_written_in_single_call_and_incomplete_copy_rejected():
+    class Sheet:
+        def __init__(self):
+            self.rows = []
+            self.calls = 0
+
+        def get(self, _):
+            return self.rows[:]
+
+        def append_rows(self, rows, value_input_option):
+            self.calls += 1
+            self.rows.extend(rows)
+
+    quote = parse_estimate(document(), "large")
+    quote["lines"] = [dict(quote["lines"][0], no=str(i)) for i in range(1, 302)]
+    sheet = Sheet()
+    assert publish_estimate(sheet, quote)
+    assert sheet.calls == 1 and len(sheet.rows) == 302
+    sheet.rows.pop()
+    with pytest.raises(ValueError):
+        publish_estimate(sheet, quote)
