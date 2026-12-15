@@ -824,13 +824,15 @@ def auto_upload(doc_type="estimate"):
                 )
                 upload_rows = ledger_file_processor.map_ledger_to_estimate_schema(ledger_data or [])
             else:
-                source_path = estimate_source.preserve_estimate(
-                    html_content, key, config.DOWNLOADS_DIR.parent / "estimate_source"
-                )
-                quote = json.loads(source_path.read_text(encoding="utf-8"))
                 upload_rows = local_file_processor.process_html_content(
                     html_content, file_path_hint=html_file.name, target_type=doc_type
                 )
+                if upload_rows:
+                    source_path = estimate_source.preserve_estimate(
+                        html_content, key, config.DOWNLOADS_DIR.parent / "estimate_source",
+                        converted_rows=upload_rows,
+                    )
+                    quote = json.loads(source_path.read_text(encoding="utf-8"))
 
             if upload_rows:
                 if rows and len(rows) + len(upload_rows) > MAX_ROWS_PER_UPLOAD:

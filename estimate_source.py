@@ -29,10 +29,18 @@ def parse_estimate(html: str, file_key: str) -> dict:
     }
 
 
-def preserve_estimate(html: str, file_key: str, directory: Path) -> Path:
+def preserve_estimate(html: str, file_key: str, directory: Path, converted_rows=None) -> Path:
     quote = parse_estimate(html, file_key)
     if not quote["lines"]:
         raise ValueError("품목 행이 없어 원본을 보존할 수 없습니다")
+    if converted_rows is not None:
+        if len(converted_rows) != len(quote["lines"]):
+            raise ValueError("원본과 변환 품목 행 수가 다릅니다")
+        for line, row in zip(quote["lines"], converted_rows):
+            if len(row) < 16:
+                raise ValueError("변환된 견적 행의 품목 정보가 없습니다")
+            line["generated_code"] = row[14]
+            line["generated_name"] = row[15]
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     # 키를 경로로 직접 사용하지 않고, 같은 원본의 재실행은 동일한 파일을 사용한다.

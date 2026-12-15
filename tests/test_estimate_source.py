@@ -36,6 +36,16 @@ def test_idempotent_preservation_and_changed_versions(tmp_path):
     assert json.loads(first.read_text(encoding="utf-8"))["lines"][0]["no"] == "1"
 
 
+def test_converted_item_identity_is_attached_to_original_row(tmp_path):
+    row = [""] * 14 + ["Y195MD8492198", "영림195 민무늬"]
+    saved = preserve_estimate(document(), "one", tmp_path, [row])
+    line = json.loads(saved.read_text(encoding="utf-8"))["lines"][0]
+    assert line["generated_code"] == row[14]
+    assert line["generated_name"] == row[15]
+    with pytest.raises(ValueError):
+        preserve_estimate(document(), "other", tmp_path, [])
+
+
 def test_empty_document_and_failed_write_do_not_create_record(tmp_path):
     with pytest.raises(ValueError):
         preserve_estimate("<html></html>", "one", tmp_path)
