@@ -64,6 +64,11 @@ def preserve_estimate(html: str, file_key: str, directory: Path, converted_rows=
     return path
 
 
+def lines_sha256(lines):
+    encoded = json.dumps(lines, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+
+
 def publish_estimate(worksheet, quote: dict) -> bool:
     """Append a complete version in one request. Repeating the same version is a no-op."""
     key = quote["file_key"]
@@ -77,6 +82,7 @@ def publish_estimate(worksheet, quote: dict) -> bool:
     ]
     metadata = {k: v for k, v in quote.items() if k != "lines"}
     metadata["row_count"] = len(quote["lines"])
+    metadata["lines_sha256"] = lines_sha256(quote["lines"])
     payload.append([key, version, "완료", json.dumps(metadata, ensure_ascii=False, sort_keys=True)])
     existing = worksheet.get("A:D")
     matching = [row for row in existing if len(row) >= 3 and row[0] == key and row[1] == version]
