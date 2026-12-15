@@ -1,0 +1,126 @@
+"""Project ERP results into two Google Sheets tabs; no ERP write access here."""
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+from mac_orders import ERP, SHEET, STATE
+from orders.mac_schedule import SEOUL
+from orders.customers import from_lookup
+from orders.intake import read_batches
+from .history import OH,LH,ORDERS,LINES,records,manual_history
+
+DB=STATE/'dashboard.sqlite'
+
+
+def now():
+    return datetime.now(SEOUL).isoformat(timespec='seconds')
+
+
+def connect():
+    db=sqlite3.connect(DB,timeout=12)
+    db.execute('create table if not exists entries(tab,k,v,remote_row integer,primary key(tab,k))')
+    db.execute('create table if not exists meta(k primary key,v)')
+    return db
+
+
+def meta(db,k,value):
+    db.execute('insert or replace into meta values(?,?)',(k,json.dumps(value,ensure_ascii=False)))
+
+
+def readmeta(db):
+    return {k:json.loads(v) for k,v in db.execute('select k,v from meta')}
+
+
+def source():
+    latest_path=STATE/'latest.json'
+    latest=json.loads(latest_path.read_text()) if latest_path.exists() else {}
+    attempts={}
+    if (STATE/'orders.sqlite').exists():
+        with sqlite3.connect((STATE/'orders.sqlite').as_uri()+'?mode=ro',uri=True) as d:
+            attempts={k:(v,s,n) for k,v,s,n in d.execute('select id,version,status,slip from attempts')}
+    events={}
+    if (STATE/'workflow.sqlite').exists():
+        with sqlite3.connect((STATE/'workflow.sqlite').as_uri()+'?mode=ro',uri=True) as d:
+            for t,k,s,p in d.execute('select at,k,stage,data from events order by id'):
+                events.setdefault(k,[]).append((t,s,json.loads(p)))
+    return latest,attempts,events
+
+
+def sync():
+    from gsheet import session,API
+    db=connect()
+    try:
+        client=session()
+        url=f'{API}/{SHEET}'
+        def call(method,path,**args):
+            r=client.request(method,url+path,timeout=40,**args);r.raise_for_status();return r.json()
+        raw=call('GET','/values/견적접수!A:D').get('values',[])
+        quotes,rejected=read_batches(raw)
+        latest,attempts,events=source()
+        last_source=quotes[-1]['file_key'] if quotes else None
+        if (STATE/'workflow.sqlite').exists():
+            with sqlite3.connect((STATE/'workflow.sqlite').as_uri()+'?mode=ro',uri=True) as d:
+                if d.execute("select 1 from sqlite_master where name='sources'").fetchone():
+                    current={(q['file_key'],q['source_sha256']):q for q in quotes}
+                    for k,v,p in d.execute('select k,v,p from sources'):
+                        current.setdefault((k,v),json.loads(p))
+                    quotes=list(current.values())
+        customers=from_lookup(json.loads((ERP/'customers_lookup.json').read_text()))
+        orders,lines=records(quotes,rejected,customers,latest,attempts,events)
+        archive,details=manual_history()
+        if not any(row[8]=='20261215-33' for row in orders.values()):
+            orders.update(archive);lines.update(details)
+        stamp=now()
+        with db:
+            for tab,data in [(ORDERS,orders),(LINES,lines)]:
+                for key,row in data.items():
+                    old=db.execute('select v from entries where tab=? and k=?',(tab,key)).fetchone()
+                    if tab==ORDERS and not row[12]:
+                        previous=json.loads(old[0]) if old else []
+                        row[12]=previous[12] if previous and previous[:12]==row[:12] and previous[13:]==row[13:] else stamp
+                    db.execute('insert into entries(tab,k,v) values(?,?,?) on conflict(tab,k) do update set v=excluded.v',
+                               (tab,key,json.dumps(row,ensure_ascii=False)))
+            meta(db,'latest',latest.get('at'))
+            meta(db,'last_source',last_source)
+            meta(db,'worker_event',events.get('@worker',[])[-1:] )
+            meta(db,'sync_state','기록 중')
+        props=call('GET','',params={'fields':'sheets.properties(sheetId,title,gridProperties)'} )['sheets']
+        props={x['properties']['title']:x['properties'] for x in props}
+        add=[{'addSheet':{'properties':{'title':tab,'gridProperties':{'frozenRowCount':1}}}} for tab in (ORDERS,LINES) if tab not in props]
+        if add:
+            for rep in call('POST',':batchUpdate',json={'requests':add})['replies']:
+                p=rep['addSheet']['properties'];props[p['title']]=p
+        current=call('GET','/values:batchGet',params=[('ranges',f"'{t}'!A:V") for t in (ORDERS,LINES)]+[('valueRenderOption','UNFORMATTED_VALUE')])['valueRanges']
+        updates=[];formatting=[];positions=[]
+        for tab,cols,remote in zip((ORDERS,LINES),(OH,LH),current):
+            vals=remote.get('values',[])
+            if vals and vals[0]!=cols:raise ValueError(f'{tab} 열 구성 확인 필요')
+            gid=props[tab]['sheetId']
+            if not vals:
+                updates.append({'range':f"'{tab}'!A1",'values':[cols]})
+                formatting.append({'repeatCell':{'range':{'sheetId':gid,'startRowIndex':0,'endRowIndex':1},
+                    'cell':{'userEnteredFormat':{'backgroundColor':{'red':.08,'green':.23,'blue':.25},'textFormat':{'bold':True,'foregroundColor':{'red':1,'green':1,'blue':1}}}},'fields':'userEnteredFormat'}})
+            where={str(r[0]):n for n,r in enumerate(vals[1:],2) if r}
+            if len(where)!=sum(bool(r) for r in vals[1:]):raise ValueError(f'{tab} 기록 ID 중복')
+            last=max(1,len(vals))
+            for key,encoded in db.execute('select k,v from entries where tab=? order by rowid',(tab,)):
+                row=json.loads(encoded);n=where.get(key)
+                if n is None:last+=1;n=last
+                existing=vals[n-1] if n<=len(vals) else []
+                if existing+['']*(len(row)-len(existing))!=row:
+                    updates.append({'range':f"'{tab}'!A{n}",'values':[row]})
+                positions.append((n,tab,key))
+            if last>props[tab]['gridProperties']['rowCount']:
+                formatting.append({'appendDimension':{'sheetId':gid,'dimension':'ROWS','length':last-props[tab]['gridProperties']['rowCount']}})
+        if formatting:call('POST',':batchUpdate',json={'requests':formatting})
+        for i in range(0,len(updates),250):
+            call('POST','/values:batchUpdate',json={'valueInputOption':'RAW','data':updates[i:i+250]})
+        with db:
+            db.executemany('update entries set remote_row=? where tab=? and k=?',positions)
+            meta(db,'gids',{t:props[t]['sheetId'] for t in (ORDERS,LINES)})
+            meta(db,'synced',now());meta(db,'sync_state','기록 완료')
+    except Exception as e:
+        with db:meta(db,'sync_state','시트 기록 대기');meta(db,'sync_error',type(e).__name__+' '+str(e)[:180] if isinstance(e,ValueError) else type(e).__name__)
+        raise
+    finally:db.close()

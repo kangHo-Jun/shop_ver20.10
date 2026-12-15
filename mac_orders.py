@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 
+from orders.journal import record, preserve
 from orders.mac_schedule import SEOUL, open_now
 from orders.customers import from_lookup
 from orders.intake import read_batches
@@ -176,8 +177,14 @@ def run(check=False):
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (STATE/'worker.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def observe(key, stage, data=None):
+            if not check:
+                record(STATE,key,stage,data)
+        observe('@worker','조회 시작')
         read = sheets()
         quotes, rejected = read_batches(read('견적접수!A:D'))
+        if not check:
+            preserve(STATE,quotes)
         customers = from_lookup(json.loads((ERP/'customers_lookup.json').read_text()))
         db = sqlite3.connect(STATE/'orders.sqlite')
         db.execute('create table if not exists attempts(id text primary key, version text, status text, slip text)')
@@ -217,16 +224,22 @@ def run(check=False):
                         for r in read('Sheet2!A2:B'):
                             if len(r)==2: known[str(r[1])].add(compare_name(r[0]))
                         review = {str(r[16]) for r in read('Sheet10!A:X') if len(r)>16}
+                    observe(key,'품목 확인')
                     items = sheet_items(order,known,review)
                     today = datetime.now(SEOUL).date()
+                    observe(key,'중복 대조')
                     duplicate_check(dict(q,_customer=cust['name']),items,today)
                     items = ensure_products(db,items)
                     wait_api()
                     if not open_now():
                         results.append([key,'다음 운영시간 대기']); continue
-                    slip = submit(db,key,q['source_sha256'],body(q,order,items,today))
+                    payload = body(q,order,items,today)
+                    observe(key,'ERP 전송',payload)
+                    slip = submit(db,key,q['source_sha256'],payload)
+                    observe(key,'Ai 확인 대기',{'slip':slip})
                     report('verify',slip,cust['name'])
                     with db: db.execute("update attempts set status='완료' where id=?", (key,))
+                    observe(key,'완료',{'slip':slip})
                     results.append([key,'완료',slip])
                 except (ValueError, InvalidOperation, RuntimeError, subprocess.SubprocessError, SystemExit) as exc:
                     results.append([key,'확인필요',str(exc)[:180]])
@@ -235,6 +248,7 @@ def run(check=False):
         tmp = STATE/'result.tmp'
         tmp.write_text(json.dumps(summary,ensure_ascii=False,indent=2))
         tmp.replace(STATE/('check.json' if check else 'latest.json'))
+        observe('@worker','조회 종료')
         return summary
 
 
@@ -242,4 +256,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--check', action='store_true',help='시트·판정 확인, ERP 쓰기 없이 종료')
     os.umask(0o077)
-    print(json.dumps(run(parser.parse_args().check), ensure_ascii=False))
+    checking = parser.parse_args().check
+    try:
+        print(json.dumps(run(checking), ensure_ascii=False))
+    except Exception as exc:
+        if not checking:
+            record(STATE,'@worker','실행 오류',{'type':type(exc).__name__})
+        raise
