@@ -105,38 +105,36 @@ def duplicate_check(quote, items, today):
     from openpyxl import load_workbook
     codes = {x[0] for x in items}
     names = {compare_name(x[1]) for x in items}
-    # The ERP report covers 13 days, including future-dated orders.
+    # Cover the intake month and future-dated orders through the end of this month.
     first = datetime.strptime(quote['estimate_date'], '%Y-%m-%d').date()
     if first > today:
         raise ValueError('견적일 확인 필요')
-    center = first
-    while True:
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'orders.xlsx'
-            report('report', path, center)
-            book = load_workbook(path, read_only=True, data_only=True)
-            try:
-                ws = book.active
-                title = str(ws['A1'].value)
-                if any(d.strftime('%Y/%m/%d') not in title for d in
-                       (center-timedelta(days=6), center+timedelta(days=6))):
-                    raise ValueError('주문 조회기간 확인 필요')
-                rows = ws.values
-                if not any(r[2:5] == ('품목코드','품목명(규격)','수량') and r[7] == '거래처명' for r in rows):
-                    raise ValueError('주문현황 양식 확인 필요')
-                for r in rows:
-                    if len(r) < 8 or not re.match(r'^\d{4}/', str(r[0])):
-                        continue
-                    customer = quote['_customer'].replace('주식회사', '').strip()
-                    same_customer = customer in str(r[7]) or customer in str(r[1])
-                    if same_customer and (quote['estimate_number'] in str(r[8:]) or
-                                          r[2] in codes or compare_name(r[3]) in names):
-                        raise ValueError(f'기존 주문 후보 {r[0]}')
-            finally:
-                book.close()
-        if center >= today:
-            return
-        center = min(today, center+timedelta(days=13))
+    start = min(first.replace(day=1), first - timedelta(days=6))
+    next_month = (today.replace(day=28) + timedelta(days=4)).replace(day=1)
+    end = max(next_month - timedelta(days=1), today + timedelta(days=6))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'orders.xlsx'
+        report('report', path, f'{start}/{end}')
+        book = load_workbook(path, read_only=True, data_only=True)
+        try:
+            ws = book.active
+            title = str(ws['A1'].value)
+            if any(d.strftime('%Y/%m/%d') not in title for d in
+                   (start, end)):
+                raise ValueError('주문 조회기간 확인 필요')
+            rows = ws.values
+            if not any(r[2:5] == ('품목코드','품목명(규격)','수량') and r[7] == '거래처명' for r in rows):
+                raise ValueError('주문현황 양식 확인 필요')
+            for r in rows:
+                if len(r) < 8 or not re.match(r'^\d{4}/', str(r[0])):
+                    continue
+                customer = quote['_customer'].replace('주식회사', '').strip()
+                same_customer = customer in str(r[7]) or customer in str(r[1])
+                if same_customer and (quote['estimate_number'] in str(r[8:]) or
+                                      r[2] in codes or compare_name(r[3]) in names):
+                    raise ValueError(f'기존 주문 후보 {r[0]}')
+        finally:
+            book.close()
 
 
 def body(quote, order, items, day):

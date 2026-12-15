@@ -24,8 +24,8 @@ def run(script, env):
 if __name__ == '__main__':
     mode, target, arg = sys.argv[1:]
     if mode == 'report':
-        day = date.fromisoformat(arg)
-        run('erp_screen.js',dict(YR_MODE=mode,YR_OUTPUT=target,YR_START=str(day-timedelta(days=6)),YR_END=str(day+timedelta(days=6))))
+        start, end = (date.fromisoformat(s) for s in arg.split('/'))
+        run('erp_screen.js',dict(YR_MODE=mode,YR_OUTPUT=target,YR_START=str(start),YR_END=str(end)))
     else:
         result = json.loads(run('erp_screen.js',dict(YR_MODE='verify')).strip())
         run('set_ai_status.js',dict(ECOUNT_SPACE=str(result['space']), ECOUNT_PAGE=result['page'],
