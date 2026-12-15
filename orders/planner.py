@@ -15,3 +15,36 @@ def group_estimate(quote, customers, aliases=None):
     # An unidentified row can belong to any customer, so no group is ready.
     return dict(file_key=quote.get('file_key'), orders=list(orders.values()), reviews=reviews,
                 status='확인필요' if reviews or not quote['lines'] else '미리보기')
+
+
+def calculate_unit_price(unit_price, grade):
+    """Preview unit price in won. Extra grade annotations do not change the multiplier."""
+    import re
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+    grades = set(re.findall(r'(?<!\d)([123])\s*단가', str(grade or '')))
+    if len(grades) != 1:
+        raise ValueError('정찰제 등급 확인필요')
+    try:
+        unit = Decimal(str(unit_price).replace(',', '').strip())
+    except InvalidOperation as exc:
+        raise ValueError('영림 단가 확인필요') from exc
+    if not unit.is_finite() or unit < 0:
+        raise ValueError('영림 단가 확인필요')
+    multiplier = {'1': Decimal('1.027'), '2': Decimal('1.16'), '3': Decimal('1.25')}[grades.pop()]
+    return int((unit * multiplier).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+
+
+def preview_prices(grouped):
+    """Add provisional unit prices to customer groups, preserving source fields."""
+    import copy
+    result = copy.deepcopy(grouped)
+    for order in result['orders']:
+        order['price_status'] = '미리보기'
+        for line in order['lines']:
+            try:
+                line['preview_unit_price'] = calculate_unit_price(line.get('unit_price', ''), order['customer'].get('grade', ''))
+            except ValueError as exc:
+                order['price_status'] = '확인필요'
+                line['price_review_reason'] = str(exc)
+    return result

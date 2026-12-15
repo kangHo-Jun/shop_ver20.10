@@ -25,3 +25,23 @@ def test_duplicate_inactive_and_legacy():
     assert resolve('휴네트웍스', duplicate)['code'] is None
     assert resolve('휴네트웍스', [dict(code='A', name='휴네트웍스', active=False)])['reason'] == '사용중단 거래처'
     assert from_lookup([['001', '상호', '팀', '', '1단가 -2%']])[0]['active'] is None
+
+
+def test_pricing_ignores_extra_annotations_and_preserves_input():
+    from orders.planner import calculate_unit_price, preview_prices
+    assert calculate_unit_price('167,000', '1단가 -2%') == 171509
+    assert calculate_unit_price('3320', '2단가 -4%/석고,PF 제외') == 3851
+    assert calculate_unit_price('59000', '3단가 +2%') == 73750
+    grouped = {'orders': [{'customer': {'grade': '1단가 -2%'}, 'lines': [{'unit_price': '167000'}]}]}
+    assert preview_prices(grouped)['orders'][0]['lines'][0]['preview_unit_price'] == 171509
+    assert 'preview_unit_price' not in grouped['orders'][0]['lines'][0]
+
+
+def test_invalid_price_and_ambiguous_grade_are_flagged():
+    from orders.planner import calculate_unit_price, preview_prices
+    import pytest
+    for unit, grade in [('100', ''), ('100', '1단가 2단가'), ('NaN', '1단가'), ('', '1단가')]:
+        with pytest.raises(ValueError):
+            calculate_unit_price(unit, grade)
+    grouped = {'orders': [{'customer': {'grade': ''}, 'lines': [{'unit_price': '100'}]}]}
+    assert preview_prices(grouped)['orders'][0]['price_status'] == '확인필요'
