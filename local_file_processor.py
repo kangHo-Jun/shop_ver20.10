@@ -113,8 +113,7 @@ def parse_html_table(html_content: str) -> list:
             
             for col in cols:
                 # div가 있으면 div 내용 사용, 아니면 셀 텍스트
-                div = col.find('div')
-                text = div.get_text(strip=True) if div else col.get_text(strip=True)
+                text = col.get_text(separator=' ', strip=True)
                 row_data_raw.append(text)
                 
             # 유효성 검사

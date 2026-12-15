@@ -31,6 +31,7 @@ from google_sheet_hub import GoogleSheetHub
 from ledger_sheet_hub import get_ledger_sheet_hub
 import ledger_file_processor
 import local_file_processor
+import estimate_source
 
 from selenium import webdriver
 from selenium.webdriver.edge.options import Options as EdgeOptions
@@ -822,6 +823,9 @@ def auto_upload(doc_type="estimate"):
                 )
                 upload_rows = ledger_file_processor.map_ledger_to_estimate_schema(ledger_data or [])
             else:
+                estimate_source.preserve_estimate(
+                    html_content, key, config.DOWNLOADS_DIR.parent / "estimate_source"
+                )
                 upload_rows = local_file_processor.process_html_content(
                     html_content, file_path_hint=html_file.name, target_type=doc_type
                 )
