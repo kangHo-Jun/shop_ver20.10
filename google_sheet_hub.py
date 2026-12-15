@@ -1,6 +1,7 @@
 import datetime
 import json
 import pickle
+import re
 import socket
 import threading
 from pathlib import Path
@@ -11,6 +12,30 @@ from google.oauth2.service_account import Credentials as ServiceAccountCredentia
 
 from config import config
 from logging_config import logger
+
+
+def shorten_estimate_code(code):
+    """초과분만 생략한다. 숫자와 사양을 보존할 수 없으면 검토 대상으로 남긴다."""
+    if len(code) <= 20:
+        return code
+
+    # 구분자를 먼저 빼고, 필요할 때만 영림 브랜드 접두사를 생략한다.
+    short = re.sub(r"[-_\s]", "", code, count=len(code) - 20)
+    if len(short) > 20 and short.startswith("Y"):
+        short = short[1:]
+    if len(short) > 20:
+        # 연동 문틀의 A3C, N3C, F3C 등에서 재질과 연동 수를 남긴다.
+        short = re.sub(r"([ANF]\d+)C(?=\d)", r"\1", short, count=1)
+
+    # 긴 한글 품목 설명은 양 끝을 남기고 가운데만 줄인다.
+    while len(short) > 20:
+        word = max(re.finditer(r"[가-힣]{3,}", short), key=lambda m: len(m[0]), default=None)
+        if word is None:
+            return ""
+        remove = min(len(short) - 20, len(word[0]) - 2)
+        start = word.start() + (len(word[0]) - remove + 1) // 2
+        short = short[:start] + short[start + remove:]
+    return short
 
 
 class GoogleSheetHub:
@@ -320,6 +345,53 @@ class GoogleSheetHub:
         values = self._worksheet(self.SHEET2_NAME).get("A2:B2000")
         return [row for row in values if any(str(cell).strip() for cell in row)]
 
+    def _alias_conflicts(self, rows, codes, aliases, joined_files):
+        conflicts = set()
+        # 기존 코드와 신규 축약 코드가 겹쳐도 기존 품목은 그대로 둔다.
+        existing = self._worksheet(self.SHEET1_NAME).get("O5:P")
+        existing = [[row[1] if len(row) > 1 else "", row[0]] for row in existing if row]
+        existing.extend(self._worksheet(self.SHEET2_NAME).get("A2:B"))
+        names = {}
+        for item in existing:
+            if len(item) >= 2:
+                names.setdefault(item[1].strip().upper(), set()).add(item[0].strip())
+        sources = {}
+        for row, code in zip(rows, codes):
+            key = aliases.get(code, code).upper()
+            sources.setdefault(key, set()).add(code)
+            if code in aliases:
+                names.setdefault(key, set()).add(str(row[15] or "").strip() if len(row) > 15 else "")
+        for code, alias in aliases.items():
+            key = alias.upper()
+            if len(sources[key]) > 1 or len(names[key]) > 1 or "" in names[key]:
+                conflicts.add(code)
+                logger.warning("[SheetHub] 축약 코드 충돌 또는 품목명 누락: %s → %s / %s", code, alias, joined_files)
+            else:
+                logger.info("[SheetHub] 견적 품목코드 축약: %s → %s / %s", code, alias, joined_files)
+        return conflicts
+
+    def _split_upload_rows(self, doc_type, rows, joined_files):
+        codes = [str(row[14] or "").strip() if len(row) > 14 else "" for row in rows]
+        aliases = {}
+        if doc_type == "estimate":
+            aliases = {code: shorten_estimate_code(code) for code in codes if len(code) > 20}
+        conflicts = {code for code, alias in aliases.items() if not alias}
+        for code in conflicts:
+            logger.warning("[SheetHub] 규격·모델 보존 축약 불가: %s / %s", code, joined_files)
+            del aliases[code]
+        if aliases:
+            conflicts.update(self._alias_conflicts(rows, codes, aliases, joined_files))
+
+        mapped_rows, unmapped_rows = [], []
+        for row, code in zip(rows, codes):
+            if not code or code in conflicts:
+                unmapped_rows.append(row)
+            else:
+                normalized = list(row)
+                normalized[14] = aliases.get(code, code)
+                mapped_rows.append(normalized)
+        return mapped_rows, unmapped_rows
+
     def stage_and_copy(self, doc_type, rows, file_names):
         self.connect()
         self.prune_old_backups()
@@ -343,14 +415,9 @@ class GoogleSheetHub:
                 "started_at": current_meta.get("started_at", ""),
                 "skipped_duplicate": True,
             }
-        # Sheet1: O열(index 14) 품목코드 기준 분리
-        mapped_rows = [r for r in rows if len(r) > 14 and str(r[14]).strip()]
-        unmapped_rows = [r for r in rows if not (len(r) > 14 and str(r[14]).strip())]
-
-        extracted_rows = self._extract_sheet2_rows(rows)
-        # Sheet2: B열(index 1) 품목코드 기준 분리
-        mapped_extracted = [r for r in extracted_rows if len(r) > 1 and str(r[1]).strip()]
-        unmapped_extracted = [r for r in extracted_rows if not (len(r) > 1 and str(r[1]).strip())]
+        mapped_rows, unmapped_rows = self._split_upload_rows(doc_type, rows, joined_files)
+        mapped_extracted = self._extract_sheet2_rows(mapped_rows)
+        unmapped_extracted = self._extract_sheet2_rows(unmapped_rows)
 
         total_sheet1_rows = self._write_sheet1_rows(mapped_rows)
         self._write_sheet2_rows(mapped_extracted)
@@ -358,7 +425,7 @@ class GoogleSheetHub:
         self._append_sheet11_rows(unmapped_extracted, saved_at, joined_files)
 
         if unmapped_rows:
-            logger.info("[SheetHub] 품목코드 없는 행: Sheet10 %s행, Sheet11 %s행", len(unmapped_rows), len(unmapped_extracted))
+            logger.info("[SheetHub] 품목코드 검토 필요: Sheet10 %s행, Sheet11 %s행", len(unmapped_rows), len(unmapped_extracted))
         self._write_sheet1_meta({
             "status": "처리중",
             "processor": self.machine_id,

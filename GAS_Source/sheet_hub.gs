@@ -55,9 +55,20 @@ function onEdit(e) {
 }
 
 // ─── 시트 내 복사/클리어 버튼 ──────────────────────────────────────
-// 빈칸 행 분리는 Python 업로드 시 처리됨 (Sheet10/11으로 자동 이동)
+// 새 견적의 코드 누락·길이 초과 행은 Python에서 Sheet10/11로 보낸다.
 // 복사버튼: 데이터 선택 + 안내 토스트
 // 클리어버튼: 백업 + 로그 + 클리어
+
+function sheetHubCheckCodeLength_(sheet, startRow, numRows, codeColumn) {
+  const codes = sheet.getRange(startRow, codeColumn, numRows, 1).getDisplayValues();
+  const index = codes.findIndex(row => Array.from(row[0].trim()).length > 20);
+  if (index < 0) return true;
+  SpreadsheetApp.getActiveSpreadsheet().toast(
+    sheet.getName() + ' ' + (startRow + index) + '행의 품목코드를 20자 이내로 수정하세요.',
+    '복사 중단', 10
+  );
+  return false;
+}
 
 function copySheet1() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -68,6 +79,7 @@ function copySheet1() {
     return;
   }
   const numRows = lastRow - SHEET_HUB.dataStartRowSheet1 + 1;
+  if (!sheetHubCheckCodeLength_(sheet, SHEET_HUB.dataStartRowSheet1, numRows, SHEET_HUB.sheet1ItemCodeIndex + 1)) return;
   ss.setActiveSheet(sheet);
   sheet.setActiveRange(sheet.getRange(SHEET_HUB.dataStartRowSheet1, 1, numRows, SHEET_HUB.sheet1CopyColumnCount));
   ss.toast('Ctrl+C → 이카운트 붙여넣기 → 저장(F8) → [클리어] 버튼 클릭', '📋 복사 준비 완료', 60);
@@ -101,6 +113,7 @@ function copySheet2() {
     return;
   }
   const numRows = lastRow - SHEET_HUB.dataStartRowSheet2 + 1;
+  if (!sheetHubCheckCodeLength_(sheet, SHEET_HUB.dataStartRowSheet2, numRows, 2)) return;
   ss.setActiveSheet(sheet);
   sheet.setActiveRange(sheet.getRange(SHEET_HUB.dataStartRowSheet2, 1, numRows, SHEET_HUB.sheet2CopyColumnCount));
   ss.toast('Ctrl+C → 이카운트 붙여넣기 → 저장(F8) → [클리어] 버튼 클릭', '📋 복사 준비 완료', 60);
