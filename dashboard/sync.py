@@ -7,8 +7,8 @@ from pathlib import Path
 from mac_orders import ERP, SHEET, STATE
 from orders.mac_schedule import SEOUL
 from orders.customers import from_lookup
-from orders.intake import read_batches
-from .history import OH,LH,ORDERS,LINES,records,manual_history
+from orders.intake import operational_batches, ignored_original
+from .history import OH,LH,ORDERS,LINES,records
 
 DB=STATE/'dashboard.sqlite'
 
@@ -56,7 +56,7 @@ def sync():
         def call(method,path,**args):
             r=client.request(method,url+path,timeout=40,**args);r.raise_for_status();return r.json()
         raw=call('GET','/values/견적접수!A:D').get('values',[])
-        quotes,rejected=read_batches(raw)
+        quotes,rejected=operational_batches(raw)
         latest,attempts,events=source()
         last_source=quotes[-1]['file_key'] if quotes else None
         if (STATE/'workflow.sqlite').exists():
@@ -64,13 +64,12 @@ def sync():
                 if d.execute("select 1 from sqlite_master where name='sources'").fetchone():
                     current={(q['file_key'],q['source_sha256']):q for q in quotes}
                     for k,v,p in d.execute('select k,v,p from sources'):
-                        current.setdefault((k,v),json.loads(p))
+                        q=json.loads(p)
+                        if not ignored_original(q.get("estimate_date"),q.get("estimate_number"),k):
+                            current.setdefault((k,v),q)
                     quotes=list(current.values())
         customers=from_lookup(json.loads((ERP/'customers_lookup.json').read_text()))
         orders,lines=records(quotes,rejected,customers,latest,attempts,events)
-        archive,details=manual_history()
-        if not any(row[8]=='20261215-33' for row in orders.values()):
-            orders.update(archive);lines.update(details)
         stamp=now()
         with db:
             for tab,data in [(ORDERS,orders),(LINES,lines)]:

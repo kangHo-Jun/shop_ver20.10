@@ -6,6 +6,7 @@ from datetime import datetime,timedelta
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from mac_orders import SHEET, STATE
+from orders.intake import ignored_original
 from orders.mac_schedule import SEOUL,open_now,slots
 from .sync import connect,readmeta,sync,ORDERS,LINES,source
 
@@ -19,6 +20,7 @@ def state():
     db=connect()
     try:
         m=readmeta(db);g=m.get('gids',{})
+        if ignored_original(key=m.get('last_source')):m['last_source']=None
         base='https://docs.google.com/spreadsheets/d/'+SHEET+'/edit'
         def link(tab,n=None):
             return base+'#gid='+str(g[tab])+('&range=A'+str(n) if n else '') if tab in g else None
@@ -29,6 +31,7 @@ def state():
         rows=[]
         for v,n in db.execute('select v,remote_row from entries where tab=?',(ORDERS,)):
             r=json.loads(v)
+            if ignored_original(r[1],r[2],r[0]):continue
             rows.append(dict(id=r[0],day=r[1],num=r[2],customer=r[3],count=r[5],status=r[6],reason=r[7],slip=r[8],total=r[11],
                              at=r[12],url=link(ORDERS,n) if n else None,items=link(LINES,detail[r[0]]) if r[0] in detail else None))
     finally:db.close()
@@ -37,7 +40,7 @@ def state():
     run=ev[-1] if ev else []
     return dict(rows=sorted(rows,key=lambda x:(x['at'],x['num']),reverse=True),meta=m,today=t.date().isoformat(),open=open_now(t),
                 next=next_tick.isoformat(),now=t.isoformat(),latest=latest.get('at'),worker=run[:2],
-                active=sorted([(v[-1][0],k,v[-1][1]) for k,v in events.items() if k!='@worker' and run and run[1]=='조회 시작' and v[-1][0]>=run[0]],reverse=True)[:1],
+                active=sorted([(v[-1][0],k,v[-1][1]) for k,v in events.items() if k!='@worker' and not ignored_original(key=k) and run and run[1]=='조회 시작' and v[-1][0]>=run[0]],reverse=True)[:1],
                 ordersUrl=link(ORDERS),linesUrl=link(LINES))
 
 

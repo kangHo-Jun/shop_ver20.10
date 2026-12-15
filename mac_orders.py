@@ -16,7 +16,7 @@ import time
 from orders.journal import record, preserve
 from orders.mac_schedule import SEOUL, open_now
 from orders.customers import from_lookup
-from orders.intake import read_batches
+from orders.intake import operational_batches
 from orders.planner import group_estimate, preview_prices
 
 ERP = Path.home() / 'Projects/ERP_자동입력'
@@ -182,7 +182,7 @@ def run(check=False):
                 record(STATE,key,stage,data)
         observe('@worker','조회 시작')
         read = sheets()
-        quotes, rejected = read_batches(read('견적접수!A:D'))
+        quotes, rejected = operational_batches(read('견적접수!A:D'))
         if not check:
             preserve(STATE,quotes)
         customers = from_lookup(json.loads((ERP/'customers_lookup.json').read_text()))

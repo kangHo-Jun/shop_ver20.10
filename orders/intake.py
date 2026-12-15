@@ -1,9 +1,22 @@
 """Validate completed sheet batches and produce review-only order previews."""
 import json
+import re
 from collections import defaultdict
 
 from estimate_source import lines_sha256
 from .planner import group_estimate, preview_prices
+
+
+def ignored_original(day='', number='', key=''):
+    return day == '2026-12-15' or any(
+        re.search(r'(?:^|[|_])261215-[0-9]+(?:$|[|_])', value or '')
+        for value in (number, key)
+    )
+
+
+def operational_batches(rows):
+    quotes, rejected = read_batches([[] if row and ignored_original(key=str(row[0])) else row for row in rows])
+    return [q for q in quotes if not ignored_original(q.get('estimate_date'), q.get('estimate_number'))], rejected
 
 
 def read_batches(rows):
