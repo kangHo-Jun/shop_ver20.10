@@ -211,6 +211,7 @@ def run(check=False):
                         if status == 'Ai확인대기' and not check:
                             report('verify',slip,cust['name'])
                             with db: db.execute("update attempts set status='완료' where id=?", (key,))
+                            observe(key,'완료',{'slip':slip})
                             status = '완료'
                         results.append([key,status,slip]); continue
                     if order['price_status'] != '미리보기':

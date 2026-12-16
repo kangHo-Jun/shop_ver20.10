@@ -23,6 +23,6 @@ def order_defaults():
     # Progress is a separate order-list control, verified after ERP assigns a voucher.
     return {
         'api_fields': {'EMP_CD': '002', 'WH_CD': '100', 'ADD_TXT_04_T': '매장'},
-        'expected': {'최초 작성자': '김은선', '출하창고': '본사창고 (안양)',
+        'expected': {'전표 최초담당자': '김은선', '출하창고': '본사창고 (안양)',
                      '담당팀': '매장', '진행상태': 'Ai'},
     }

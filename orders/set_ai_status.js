@@ -25,23 +25,42 @@ async function inspect(select = false) {
     }
     if (matches.length !== 1) throw Error("조회 목록에서 전표 한 건을 확인해야 합니다.");
     const { row, value } = matches[0];
-    if (value("거래처명") !== customer || value("최초작성자") !== "김은선" ||
+    if (value("거래처명") !== customer ||
         value("담당팀") !== "매장" || value("출하창고")?.replace(/\s/g, "") !== "본사창고(안양)") {
-      throw Error("거래처·최초 작성자·팀·창고 불일치");
+      throw Error("거래처·팀·창고 불일치");
     }
     if (select && value("진행상태") !== "Ai") {
       const box = row.querySelector('input[type="checkbox"]');
       const selected = tables.flatMap(t => Array.from(t.querySelectorAll('input[type="checkbox"]:checked')));
       if (!box || selected.some(other => other !== box)) throw Error("다른 전표 선택 여부 확인 필요");
-      if (!box.checked) box.click();
-      if (!box.checked) throw Error("전표 선택 실패");
+      box.setAttribute("data-yr-voucher", voucher);
     }
     return value("진행상태");
   }, { voucher, customer: ECOUNT_CUSTOMER, select });
 }
+await page.waitForSelector('role:link[name="' + voucher + '"]');
+await inspect();
+await page.click('role:link[name="' + voucher + '"]');
+try {
+  await page.waitForSelector('input[data-cid="emp_cd"][readonly]');
+  const employee = await page.evaluate(() => Array.from(document.querySelectorAll('input[data-cid="emp_cd"]'))
+    .filter(e => e.offsetWidth).map(e => e.value.trim()));
+  if (employee.join("|") !== "002|김은선") throw Error("전표 최초담당자 불일치");
+} finally {
+  await page.click('role:button[name="닫기"]');
+}
 if (await inspect(true) !== "Ai") {
+  const selector = 'input[data-yr-voucher="' + voucher + '"]';
+  if (!await page.evaluate(s => document.querySelector(s)?.checked, selector)) await page.click(selector);
+  const exact = await page.evaluate(s => {
+    const checked = Array.from(document.querySelectorAll('table input[type="checkbox"]:checked')).filter(e => e.offsetWidth);
+    return checked.length === 1 && checked[0].matches(s);
+  }, selector);
+  if (!exact) throw Error("선택 전표 확인 필요");
   await page.click('role:button[name="진행상태변경 "]');
   await page.click('role:link[name="Ai"]');
+  await page.waitForFunction(v => Array.from(document.querySelectorAll("tr")).some(row =>
+    Array.from(row.cells).some(c => c.innerText.trim() === v) &&
+    Array.from(row.cells).some(c => c.innerText.trim() === "Ai")), voucher);
 }
-if (await inspect() !== "Ai") throw Error("ERP 진행상태 재조회 필요. 주문서를 재전송하지 마세요.");
-console.log(ECOUNT_NEW_VOUCHER, "Ai 확인");
+if (await inspect() !== "Ai") throw Error("ERP 진행상태 재조회 필요");

@@ -18,7 +18,7 @@ def run(script, env):
         # Browser diagnostics may contain session URLs. Only report the error class.
         first = next((line.split(':')[0][:60] for line in result.stderr.splitlines() if 'Error:' in line), 'ERP 조회 오류')
         raise RuntimeError(first)
-    return result.stdout
+    return (result.stdout + '\n' + result.stderr).splitlines()
 
 
 if __name__ == '__main__':
@@ -27,6 +27,8 @@ if __name__ == '__main__':
         start, end = (date.fromisoformat(s) for s in arg.split('/'))
         run('erp_screen.js',dict(YR_MODE=mode,YR_OUTPUT=target,YR_START=str(start),YR_END=str(end)))
     else:
-        result = json.loads(run('erp_screen.js',dict(YR_MODE='verify')).strip())
+        marker = 'YR_PAGE='
+        payload, = [line[len(marker):] for line in run('erp_screen.js', dict(YR_MODE='verify')) if line.startswith(marker)]
+        result = json.loads(payload)
         run('set_ai_status.js',dict(ECOUNT_SPACE=str(result['space']), ECOUNT_PAGE=result['page'],
                                     ECOUNT_NEW_VOUCHER=target,ECOUNT_CUSTOMER=arg))

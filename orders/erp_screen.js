@@ -55,5 +55,5 @@ if (reporting) {
   await page.click('role:button[name="Excel(화면)"]');
   await (await event).saveAs(process.env.YR_OUTPUT);
 } else {
-  console.log(JSON.stringify({space:task.spaceId,page:page.label}));
+  console.log("YR_PAGE=" + JSON.stringify({space:task.spaceId,page:page.label}));
 }
