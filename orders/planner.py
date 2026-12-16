@@ -9,6 +9,11 @@ def group_estimate(quote, customers, aliases=None):
     excluded = []
     for line in quote['lines']:
         manager = excluded_manager(line.get('note'))
+        note_words = (line.get('note') or '').split()
+        if (quote.get('file_key') == '2026-12-16_261216-035_산업' and str(line.get('no')) == '57'
+                and note_words[:1] == ['네스예안방']):
+            excluded.append(dict(line, manager=None, reason='사용자 지정 매장 등록 제외'))
+            continue
         if kairos_customer(line.get('note')):
             excluded.append(dict(line, manager=manager, reason='오늘의집 고객 카이로스 제외'))
             continue
