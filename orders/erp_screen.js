@@ -2,7 +2,7 @@
 const label = "영림 자동 주문 검증";
 const entry = (await listTaskSpaces()).find(s => s.name === label);
 const task = entry ? await taskSpace(entry.id) : await taskSpace(label);
-const page = (await task.pages())[0] || task.page("p1");
+const page = (await task.pages()).slice(-1)[0] || task.page("p1");
 if (!(await page.url()).includes(".ecount.com/ec")) {
   await page.goto("https://login.ecount.com/Login/KR/");
 }

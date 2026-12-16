@@ -3,10 +3,21 @@ from .customers import resolve
 from .registration import excluded_manager, kairos_customer, order_defaults
 
 
+# Partial release approved for this immutable estimate revision only.
+_PARTIAL_VERSION = '892e2d8325922741fd50d0a377c5a2c7e443c2232750e380ff59945fe9734cb8'
+_APPROVED_ROWS = {
+    '3780702439': set(range(2, 10)), '00000': {10}, '1080867903-001': {11, 28, 29},
+    '5627800282': {30, 31}, '4054500486': {46}, '7601302513': {47, 48},
+    '1388130716': set(range(50, 57)),
+}
+
+
 def group_estimate(quote, customers, aliases=None):
     orders = {}
     reviews = []
     excluded = []
+    partial = (quote.get('file_key') == '2026-12-16_261216-035_산업'
+               and quote.get('source_sha256') == _PARTIAL_VERSION)
     for line in quote['lines']:
         manager = excluded_manager(line.get('note'))
         note_words = (line.get('note') or '').split()
@@ -27,9 +38,14 @@ def group_estimate(quote, customers, aliases=None):
             reviews.append(dict(no=line.get('no'), note=line.get('note', ''), reason=result['reason'], candidates=result['candidates']))
             continue
         code = result['code']
+        if partial and int(line['no']) not in _APPROVED_ROWS.get(code, set()):
+            reviews.append(dict(no=line['no'], note=line.get('note'), reason='부분 등록 승인 범위 외', candidates=[code]))
+            continue
         orders.setdefault(code, dict(customer_code=code, customer=result['customer'], registration=order_defaults(), lines=[]))['lines'].append(dict(line))
     # An unidentified row can belong to any customer, so no group is ready.
     status = '확인필요' if reviews or not quote['lines'] else ('미리보기' if orders else '등록대상없음')
+    if partial and {code: {int(l['no']) for l in o['lines']} for code, o in orders.items()} == _APPROVED_ROWS:
+        status = '미리보기'
     return dict(file_key=quote.get('file_key'), orders=list(orders.values()), reviews=reviews,
                 excluded=excluded, status=status)
 

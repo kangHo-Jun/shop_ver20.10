@@ -35,6 +35,7 @@ def records(quotes,rejected,customers,latest,attempts,events):
             if num in HOLD: state='보류'; reason='지정 보류 견적'
             if state=='확인필요' and not reason and group['reviews']:
                 reason='동일 견적에 거래처 미식별 행이 있습니다'
+            if code=='미식별' and group['status']=='미리보기':state='보류'
             if code=='제외':state='제외'
             elif result and state=='확인필요' and len(result)>1:reason=result[1]
             if state=='등록대상없음':state='제외'
