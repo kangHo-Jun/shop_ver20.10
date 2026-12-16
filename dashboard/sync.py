@@ -109,6 +109,10 @@ def sync():
             last=max(1,len(vals))
             for key,encoded in db.execute('select k,v from entries where tab=? order by rowid',(tab,)):
                 row=json.loads(encoded);n=where.get(key)
+                active = orders if tab==ORDERS else lines
+                if row[2]=='261216-035' and tuple(key.split('|')[:2]) in source_versions and key not in active:
+                    status_col = 6 if tab==ORDERS else 19
+                    row[status_col] = '이전 기록(집계 제외) · ' + row[status_col]
                 if n is None:last+=1;n=last
                 existing=vals[n-1] if n<=len(vals) else []
                 if existing+['']*(len(row)-len(existing))!=row:

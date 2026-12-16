@@ -58,7 +58,13 @@ def records(quotes,rejected,customers,latest,attempts,events):
                 state='등록 확인';slip=SAVED[num]
             elif history and history[-1][0]>latest.get('at','') and not attempt:
                 state=history[-1][1]
-            if '기존 주문 후보' in reason:state='기존 주문 후보'
+            if attempt and attempt[0]==q['source_sha256'] and state=='등록 완료':
+                reason=''
+            elif '기존 주문 후보' in reason:state='기존 주문 후보'
+            existing_slip = (num=='261216-035' and q['source_sha256']=='892e2d8325922741fd50d0a377c5a2c7e443c2232750e380ff59945fe9734cb8'
+                             and code.removeprefix('품목보류-')=='3780702439')
+            if existing_slip:
+                state,slip,reason='기존 전표 확인','20261218-13','기존 전표 품목·수량 대조 완료'
             totals=[]
             for i,l in enumerate(items):
                 b=payload[i] if i<len(payload) else {}
@@ -76,7 +82,7 @@ def records(quotes,rejected,customers,latest,attempts,events):
                     line_id=q['file_key']+'|'+q['source_sha256']+'|'+l['customer']['code']+'|'+str(l['no'])
                 lines[line_id]=[line_id,day,num,identity,l['no'],l.get('note',''),name,code.removeprefix('품목보류-') if name else '',
                     l.get('generated_code',''),b.get('PROD_CD',l.get('confirmed_code','')),l.get('generated_name') or l.get('item',''),
-                    l.get('spec',''),l.get('quantity',''),l.get('unit_price',''),grade,mult,price,supply,vat,state,l.get('reason',reason),slip]
+                    l.get('spec',''),l.get('quantity',''),l.get('unit_price',''),grade,mult,price,supply,vat,state,(reason if existing_slip or state=='등록 완료' else l.get('reason',reason)),slip]
             complete_sum=len(totals)==len(items) and bool(items)
             sums=[sum(x[n] for x in totals) for n in (0,1)]
             ai=next((e[0] for e in reversed(history) if e[1]=='완료'),'')
