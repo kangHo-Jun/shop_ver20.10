@@ -31,7 +31,7 @@ def records(quotes,rejected,customers,latest,attempts,events):
         for item in group['held_items']:
             held[item['customer']['code']].append(item)
         for customer_code, items in held.items():
-            parts.append(('품목보류-'+customer_code, items[0]['customer']['name'], '', items, '원본 품목코드 미기재'))
+            parts.append(('품목보류-'+customer_code, items[0]['customer']['name'], '', items, ' / '.join(dict.fromkeys(l['reason'] for l in items))))
         for code,name,grade,items,reason in parts:
             key=stem+'|'+code
             identity=q['file_key']+'|'+q['source_sha256']+'|'+code
@@ -44,7 +44,7 @@ def records(quotes,rejected,customers,latest,attempts,events):
             if code=='제외':state='제외'
             elif result and state=='확인필요' and len(result)>1:reason=result[1]
             if state=='등록대상없음':state='제외'
-            if code.startswith('품목보류-'):state,reason='보류','원본 품목코드 미기재'
+            if code.startswith('품목보류-'):state='보류';reason=' / '.join(dict.fromkeys(l['reason'] for l in items))
             slip=''
             history=[e for e in events.get(key,[]) if e[1]!='조회 종료']
             sent=[e for e in history if e[1]=='ERP 전송']
@@ -75,7 +75,7 @@ def records(quotes,rejected,customers,latest,attempts,events):
                 if code.startswith('품목보류-'):
                     line_id=q['file_key']+'|'+q['source_sha256']+'|'+l['customer']['code']+'|'+str(l['no'])
                 lines[line_id]=[line_id,day,num,identity,l['no'],l.get('note',''),name,code.removeprefix('품목보류-') if name else '',
-                    l.get('generated_code',''),b.get('PROD_CD',''),l.get('generated_name') or l.get('item',''),
+                    l.get('generated_code',''),b.get('PROD_CD',l.get('confirmed_code','')),l.get('generated_name') or l.get('item',''),
                     l.get('spec',''),l.get('quantity',''),l.get('unit_price',''),grade,mult,price,supply,vat,state,l.get('reason',reason),slip]
             complete_sum=len(totals)==len(items) and bool(items)
             sums=[sum(x[n] for x in totals) for n in (0,1)]

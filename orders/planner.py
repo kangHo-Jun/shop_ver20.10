@@ -5,6 +5,11 @@ from .registration import excluded_manager, kairos_customer, order_defaults
 
 # Partial release approved for this immutable estimate revision only.
 _PARTIAL_VERSION = '892e2d8325922741fd50d0a377c5a2c7e443c2232750e380ff59945fe9734cb8'
+_CONFIRMED_HELD_CODES = {
+    '10': '(2)700영연동용피봇',
+    '55': '(2)700영에어타832',
+    '56': '(2)700영에어타1000',
+}
 _APPROVED_ROWS = {
     '3780702439': {2, 3, 4, 5, 6, 8}, '1080867903-001': {11, 28, 29},
     '5627800282': {30, 31}, '4054500486': {46}, '7601302513': {47, 48},
@@ -40,7 +45,9 @@ def group_estimate(quote, customers, aliases=None):
             continue
         code = result['code']
         if partial and int(line['no']) in {7, 9, 10, 55, 56}:
-            held_items.append(dict(line, customer=result['customer'], reason='원본 품목코드 미기재'))
+            confirmed_code = _CONFIRMED_HELD_CODES.get(str(line['no']), '')
+            reason = 'ERP 품목코드 확정 · 미전송' if confirmed_code else '원본 품목코드 미기재'
+            held_items.append(dict(line, customer=result['customer'], confirmed_code=confirmed_code, reason=reason))
             continue
         if partial and int(line['no']) not in _APPROVED_ROWS.get(code, set()):
             reviews.append(dict(no=line['no'], note=line.get('note'), reason='부분 등록 승인 범위 외', candidates=[code]))
