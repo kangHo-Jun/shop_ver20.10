@@ -15,7 +15,7 @@ import time
 
 from orders.journal import record, preserve
 from orders.mac_schedule import SEOUL, open_now
-from orders.customers import from_lookup
+from orders.customers import operational_customers
 from orders.intake import operational_batches
 from orders.planner import group_estimate, preview_prices
 
@@ -185,7 +185,7 @@ def run(check=False):
         quotes, rejected = operational_batches(read('견적접수!A:D'))
         if not check:
             preserve(STATE,quotes)
-        customers = from_lookup(json.loads((ERP/'customers_lookup.json').read_text()))
+        customers = operational_customers(ERP, STATE)
         db = sqlite3.connect(STATE/'orders.sqlite')
         db.execute('create table if not exists attempts(id text primary key, version text, status text, slip text)')
         db.execute('create table if not exists item_attempts(code text primary key)')

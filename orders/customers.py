@@ -1,4 +1,6 @@
 """Find customer names in estimate notes without modifying the original text."""
+import json
+from pathlib import Path
 import re
 import unicodedata
 
@@ -15,19 +17,43 @@ def from_lookup(rows):
             for r in rows if len(r) >= 3]
 
 
+def operational_customers(erp, state):
+    customers = from_lookup(json.loads((erp / 'customers_lookup.json').read_text()))
+    pairs = json.loads((state / 'customer_aliases.json').read_text())
+    by_name = {}
+    for customer in customers:
+        by_name.setdefault(normalize(customer['name']), []).append(customer)
+    by_alias = {}
+    for name, alias in pairs:
+        if len(normalize(alias)) >= 2 and re.fullmatch(r'[\w &./+-]+', normalize(alias)):
+            by_alias.setdefault(normalize(alias), set()).add(normalize(name))
+    for alias, names in by_alias.items():
+        targets = [c for name in names for c in by_name.get(name, [])]
+        for customer in targets:
+            customer.setdefault('short_names', set()).add(alias)
+            if any(name not in by_name for name in names):
+                customer.setdefault('ambiguous_aliases', set()).add(alias)
+    return customers
+
+
 def resolve(note, customers, aliases=None):
     text = normalize(note)
     matches = {}
-    for customer in customers:
-        names = [customer.get('name', '')]
-        names += [name for name, code in (aliases or {}).items() if str(code) == str(customer['code'])]
-        for name in names:
-            term = normalize(name)
-            if len(term) < 2:
-                continue
-            pattern = r'(?<![\w])' + re.escape(term).replace(r'\ ', r'\s+') + r'(?![\w])'
-            if re.search(pattern, text):
-                matches.setdefault(str(customer['code']), []).append(customer)
+    for short in (False, True):
+        for customer in customers:
+            names = customer.get('short_names', ()) if short else [customer.get('name', '')]
+            names = list(names) + [name for name, code in (aliases or {}).items() if short and str(code) == str(customer['code'])]
+            for name in names:
+                term = normalize(name)
+                if len(term) < 2:
+                    continue
+                pattern = r'(?<![\w])' + re.escape(term).replace(r'\ ', r'\s+') + r'(?![\w])'
+                if re.search(pattern, text):
+                    if short and term in customer.get('ambiguous_aliases', ()):
+                        return dict(code=None, reason='거래처 복수 후보', candidates=[])
+                    matches.setdefault(str(customer['code']), []).append(customer)
+        if matches:
+            break
     candidates = sorted(matches)
     if len(candidates) != 1:
         return dict(code=None, reason='거래처 미식별' if not candidates else '거래처 복수 후보', candidates=candidates)

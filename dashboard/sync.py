@@ -6,7 +6,7 @@ from pathlib import Path
 
 from mac_orders import ERP, SHEET, STATE
 from orders.mac_schedule import SEOUL
-from orders.customers import from_lookup
+from orders.customers import operational_customers
 from orders.intake import operational_batches, ignored_original
 from .history import OH,LH,ORDERS,LINES,records
 
@@ -68,7 +68,7 @@ def sync():
                         if not ignored_original(q.get("estimate_date"),q.get("estimate_number"),k):
                             current.setdefault((k,v),q)
                     quotes=list(current.values())
-        customers=from_lookup(json.loads((ERP/'customers_lookup.json').read_text()))
+        customers=operational_customers(ERP, STATE)
         orders,lines=records(quotes,rejected,customers,latest,attempts,events)
         stamp=now()
         with db:
