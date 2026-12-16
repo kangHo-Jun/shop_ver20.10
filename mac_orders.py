@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 
+from orders.source_rows import load_portions, split_orders
 from orders.journal import record, preserve
 from orders.mac_schedule import SEOUL, open_now
 from orders.customers import operational_customers
@@ -104,7 +105,7 @@ def report(mode, target, arg):
     subprocess.run([str(REPORT_PY), str(REPORT), mode, str(target), str(arg)], check=True, timeout=360)
 
 
-def duplicate_check(quote, items, today):
+def duplicate_check(quote, items, today, managed_slips=()):
     from openpyxl import load_workbook
     codes = {x[0] for x in items}
     names = {compare_name(x[1]) for x in items}
@@ -128,16 +129,38 @@ def duplicate_check(quote, items, today):
             rows = ws.values
             if not any(r[2:5] == ('품목코드','품목명(규격)','수량') and r[7] == '거래처명' for r in rows):
                 raise ValueError('주문현황 양식 확인 필요')
-            for r in rows:
-                if len(r) < 8 or not re.match(r'^\d{4}/', str(r[0])):
-                    continue
-                customer = quote['_customer'].replace('주식회사', '').strip()
-                same_customer = customer in str(r[7]) or customer in str(r[1])
-                if same_customer and (quote['estimate_number'] in str(r[8:]) or
-                                      r[2] in codes or compare_name(r[3]) in names):
-                    raise ValueError(f'기존 주문 후보 {r[0]}')
+            return daily_target(rows, quote, today, codes, names, managed_slips)
         finally:
             book.close()
+
+
+def daily_target(rows, quote, today, codes, names, managed_slips):
+    customer = quote['_customer'].strip()
+    candidates = set(managed_slips)
+    seen = set()
+    for row in rows:
+        if len(row) < 8:
+            continue
+        match = re.fullmatch(r'(\d{4})/(\d{2})/(\d{2})\s*-\s*(\d+)', str(row[0]).strip())
+        if not match:
+            continue
+        day = ''.join(match.groups()[:3])
+        slip = day + '-' + match[4]
+        exact = customer == str(row[7]).strip()
+        if exact and day == today.strftime('%Y%m%d'):
+            seen.add(slip)
+            candidates.add(slip)
+            if slip in managed_slips:
+                continue
+        term = customer.replace('주식회사', '').strip()
+        if term and (term in str(row[7]) or term in str(row[1])):
+            if quote['estimate_number'] in str(row[8:]) or row[2] in codes or compare_name(row[3]) in names:
+                raise ValueError(f'기존 주문 후보 {row[0]}')
+    if set(managed_slips) - seen:
+        raise ValueError('당일 저장 전표 ERP 재조회 필요')
+    if len(candidates) > 1:
+        raise ValueError('당일 동일 거래처 전표 복수 · 병합 대상 확인 필요')
+    return next(iter(candidates), None)
 
 
 def body(quote, order, items, day):
@@ -145,8 +168,7 @@ def body(quote, order, items, day):
     for code, name, qty, price in items:
         fields = dict(order['registration']['api_fields'], IO_DATE=day.strftime('%Y%m%d'),
                       UPLOAD_SER_NO='1', CUST=order['customer_code'], PROD_CD=code,
-                      PROD_DES=name, QTY=str(qty), PRICE=str(price),
-                      REMARKS='영림견적 ' + quote['estimate_number'])
+                      PROD_DES=name, QTY=str(qty), PRICE=str(price))
         supply = (qty * price).quantize(Decimal('1'),rounding=ROUND_HALF_UP)
         vat = (supply * Decimal('0.1')).quantize(Decimal('1'),rounding=ROUND_HALF_UP)
         fields.update(SUPPLY_AMT=str(supply),VAT_AMT=str(vat),ADD_NUM_01=str(supply+vat))
@@ -172,6 +194,16 @@ def submit(db, key, version, payload):
     return slips[0]
 
 
+def append_order(db, key, version, slip, payload, customer):
+    from orders.report_check import edit_order
+    with db:
+        db.execute('insert into attempts values(?,?,?,?)',(key,version,'저장확인필요',slip))
+    edit_order(slip, customer, [entry['BulkDatas'] for entry in payload['SaleOrderList']])
+    with db:
+        db.execute("update attempts set status='Ai확인대기' where id=?", (key,))
+    return slip
+
+
 def run(check=False):
     from collections import defaultdict
     if not check and not open_now():
@@ -191,6 +223,9 @@ def run(check=False):
         db = sqlite3.connect(STATE/'orders.sqlite')
         db.execute('create table if not exists attempts(id text primary key, version text, status text, slip text)')
         db.execute('create table if not exists item_attempts(code text primary key)')
+        db.execute('create table if not exists daily_intents(id text primary key, day text, customer text)')
+        db.execute('create table if not exists source_portions(file_key,version,customer,token,rows,primary key(file_key,version,token))')
+        portions = load_portions(db)
         results = []
         known = None
         for q in quotes:
@@ -205,9 +240,9 @@ def run(check=False):
             preview = preview_prices(group_estimate(q, customers))
             if preview['status'] != '미리보기':
                 results.append([num,preview['status']]); continue
-            for order in preview['orders']:
+            for order in split_orders(q,preview['orders'],portions):
                 cust = order['customer']
-                key = '|'.join((q['file_key'].rsplit('_',1)[-1],num,cust['code']))
+                key = '|'.join((q['file_key'].rsplit('_',1)[-1],num,order['portion']))
                 old = db.execute('select status,slip from attempts where id=?',(key,)).fetchone()
                 try:
                     if old:
@@ -218,7 +253,7 @@ def run(check=False):
                             observe(key,'완료',{'slip':slip})
                             status = '완료'
                         results.append([key,status,slip]); continue
-                    if key in EXCLUDED_ORDERS:
+                    if '|'.join((q['file_key'].rsplit('_',1)[-1],num,cust['code'])) in EXCLUDED_ORDERS:
                         results.append([key,'제외','사용자 지정 등록 제외'])
                         continue
                     if order['price_status'] != '미리보기':
@@ -236,14 +271,28 @@ def run(check=False):
                     items = sheet_items(order,known,review)
                     today = datetime.now(SEOUL).date()
                     observe(key,'중복 대조')
-                    duplicate_check(dict(q,_customer=cust['name']),items,today)
+                    day = today.strftime('%Y%m%d')
+                    unresolved = db.execute("select 1 from daily_intents i join attempts a using(id) where i.day=? and i.customer=? and a.status='저장확인필요'",(day,cust['code'])).fetchone()
+                    if unresolved:
+                        raise ValueError('당일 거래처 전표 저장 여부 확인 필요')
+                    managed = {slip for oid,slip in db.execute('select id,slip from attempts where slip like ?', (day+'-%',))
+                               if oid.split('|')[-1].split('~')[0].removeprefix('품목보류-') == cust['code']}
+                    target = duplicate_check(dict(q,_customer=cust['name']),items,today,managed)
                     items = ensure_products(db,items)
                     wait_api()
                     if not open_now():
                         results.append([key,'다음 운영시간 대기']); continue
                     payload = body(q,order,items,today)
                     observe(key,'ERP 전송',payload)
-                    slip = submit(db,key,q['source_sha256'],payload)
+                    with db:
+                        db.execute('insert or ignore into source_portions values(?,?,?,?,?)',
+                                   (q['file_key'],q['source_sha256'],cust['code'],order['portion'],
+                                    json.dumps([str(line['no']) for line in order['lines']])))
+                        db.execute('insert or replace into daily_intents values(?,?,?)',(key,day,cust['code']))
+                    if target:
+                        slip = append_order(db,key,q['source_sha256'],target,payload,cust['name'])
+                    else:
+                        slip = submit(db,key,q['source_sha256'],payload)
                     observe(key,'Ai 확인 대기',{'slip':slip})
                     report('verify',slip,cust['name'])
                     with db: db.execute("update attempts set status='완료' where id=?", (key,))

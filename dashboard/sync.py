@@ -7,6 +7,7 @@ from pathlib import Path
 from mac_orders import ERP, SHEET, STATE
 from orders.mac_schedule import SEOUL
 from orders.customers import operational_customers
+from orders.source_rows import load_portions
 from orders.intake import operational_batches, ignored_original
 from .history import OH,LH,ORDERS,LINES,records
 
@@ -69,7 +70,11 @@ def sync():
                             current.setdefault((k,v),q)
                     quotes=list(current.values())
         customers=operational_customers(ERP, STATE)
-        orders,lines=records(quotes,rejected,customers,latest,attempts,events)
+        portions={}
+        if (STATE/'orders.sqlite').exists():
+            with sqlite3.connect((STATE/'orders.sqlite').as_uri()+'?mode=ro',uri=True) as ledger:
+                portions=load_portions(ledger)
+        orders,lines=records(quotes,rejected,customers,latest,attempts,events,portions)
         stamp=now()
         with db:
             for tab,data in [(ORDERS,orders),(LINES,lines)]:

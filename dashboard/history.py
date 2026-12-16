@@ -4,6 +4,7 @@ import json
 import sqlite3
 
 from mac_orders import STATE, SAVED, HOLD, CLOSED_ESTIMATES, EXCLUDED_ORDERS
+from orders.source_rows import split_orders
 from orders.planner import group_estimate, preview_prices
 
 ORDERS='주문처리현황'
@@ -16,13 +17,13 @@ def money(v):
     return int(Decimal(str(v)).quantize(Decimal('1'),rounding=ROUND_HALF_UP))
 
 
-def records(quotes,rejected,customers,latest,attempts,events):
+def records(quotes,rejected,customers,latest,attempts,events,portions=None):
     results={r[0]:r[1:] for r in latest.get('results',[])}
     orders,lines={},{}
     for q in quotes:
         num=q['estimate_number']; day=q.get('estimate_date',''); stem=q['file_key'].rsplit('_',1)[-1]+'|'+num
         group=preview_prices(group_estimate(q,customers))
-        parts=[(o['customer_code'],o['customer']['name'],o['customer'].get('grade',''),o['lines'],'') for o in group['orders']]
+        parts=[(o['portion'],o['customer']['name'],o['customer'].get('grade',''),o['lines'],'') for o in split_orders(q,group['orders'],portions or {})]
         for label,entries in [('제외',group['excluded']),('미식별',group['reviews'])]:
             reasons={e['no']:e['reason'] for e in entries}
             items=[dict(l,reason=reasons[l['no']]) for l in q['lines'] if l['no'] in reasons]
@@ -86,13 +87,13 @@ def records(quotes,rejected,customers,latest,attempts,events):
                 mult={'1':1.027,'2':1.16,'3':1.25}[tier[1]] if price!='' and tier else ''
                 if code.startswith('품목보류-'):
                     line_id=q['file_key']+'|'+q['source_sha256']+'|'+l['customer']['code']+'|'+str(l['no'])
-                lines[line_id]=[line_id,day,num,identity,l['no'],l.get('note',''),name,code.removeprefix('품목보류-') if name else '',
+                lines[line_id]=[line_id,day,num,identity,l['no'],l.get('note',''),name,code.split('~')[0].removeprefix('품목보류-') if name else '',
                     l.get('generated_code',''),b.get('PROD_CD',l.get('confirmed_code','')),l.get('generated_name') or l.get('item',''),
                     l.get('spec',''),l.get('quantity',''),l.get('unit_price',''),grade,mult,price,supply,vat,state,(reason if user_excluded or closed_unmatched or existing_slip or state=='등록 완료' else l.get('reason',reason)),slip]
             complete_sum=len(totals)==len(items) and bool(items)
             sums=[sum(x[n] for x in totals) for n in (0,1)]
             ai=next((e[0] for e in reversed(history) if e[1]=='완료'),'')
-            orders[identity]=[identity,day,num,name,code.removeprefix('품목보류-') if name else '',len(items),state,reason,slip,
+            orders[identity]=[identity,day,num,name,code.split('~')[0].removeprefix('품목보류-') if name else '',len(items),state,reason,slip,
                 *(sums+[sum(sums)] if complete_sum else ['','','']), '',sent_at,ai,
                 '\n'.join(e[0]+' '+e[1] for e in history[-30:])]
     for r in rejected:
