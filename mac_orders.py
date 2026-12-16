@@ -24,6 +24,7 @@ REPORT_PY = sys.executable
 REPORT = Path(__file__).resolve().parent / 'orders/report_check.py'
 STATE = Path.home() / 'Library/Application Support/DaesanYoungrimOrders'
 SHEET = '1oEyPMkRxIOKZ8DTS7KnwwSpxftgYO4HSIR1S06Pl2Kk'
+EXCLUDED_ORDERS = {'임업|261216-020|00152', '임업|261216-020|5638102304'}
 CLOSED_ESTIMATES = {'261216-035'}
 HOLD = {'261215-140', '261127-083'}
 SAVED = {'261215-082': '20261215-33'}
@@ -217,6 +218,9 @@ def run(check=False):
                             observe(key,'완료',{'slip':slip})
                             status = '완료'
                         results.append([key,status,slip]); continue
+                    if key in EXCLUDED_ORDERS:
+                        results.append([key,'제외','사용자 지정 등록 제외'])
+                        continue
                     if order['price_status'] != '미리보기':
                         raise ValueError('단가 확인 필요')
                     if check:

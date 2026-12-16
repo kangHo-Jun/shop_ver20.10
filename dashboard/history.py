@@ -3,7 +3,7 @@ from decimal import Decimal, ROUND_HALF_UP
 import json
 import sqlite3
 
-from mac_orders import STATE, SAVED, HOLD, CLOSED_ESTIMATES
+from mac_orders import STATE, SAVED, HOLD, CLOSED_ESTIMATES, EXCLUDED_ORDERS
 from orders.planner import group_estimate, preview_prices
 
 ORDERS='주문처리현황'
@@ -68,6 +68,9 @@ def records(quotes,rejected,customers,latest,attempts,events):
             closed_unmatched = num in CLOSED_ESTIMATES and code=='미식별'
             if closed_unmatched:
                 state,reason='제외','업체명 미확인 · 사용자 지정 제외'
+            user_excluded = key in EXCLUDED_ORDERS and not attempt
+            if user_excluded:
+                state,reason='제외','사용자 지정 등록 제외'
             totals=[]
             for i,l in enumerate(items):
                 b=payload[i] if i<len(payload) else {}
@@ -85,7 +88,7 @@ def records(quotes,rejected,customers,latest,attempts,events):
                     line_id=q['file_key']+'|'+q['source_sha256']+'|'+l['customer']['code']+'|'+str(l['no'])
                 lines[line_id]=[line_id,day,num,identity,l['no'],l.get('note',''),name,code.removeprefix('품목보류-') if name else '',
                     l.get('generated_code',''),b.get('PROD_CD',l.get('confirmed_code','')),l.get('generated_name') or l.get('item',''),
-                    l.get('spec',''),l.get('quantity',''),l.get('unit_price',''),grade,mult,price,supply,vat,state,(reason if closed_unmatched or existing_slip or state=='등록 완료' else l.get('reason',reason)),slip]
+                    l.get('spec',''),l.get('quantity',''),l.get('unit_price',''),grade,mult,price,supply,vat,state,(reason if user_excluded or closed_unmatched or existing_slip or state=='등록 완료' else l.get('reason',reason)),slip]
             complete_sum=len(totals)==len(items) and bool(items)
             sums=[sum(x[n] for x in totals) for n in (0,1)]
             ai=next((e[0] for e in reversed(history) if e[1]=='완료'),'')
