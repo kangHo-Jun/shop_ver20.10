@@ -33,6 +33,11 @@ def operational_customers(erp, state):
             customer.setdefault('short_names', set()).add(alias)
             if any(name not in by_name for name in names):
                 customer.setdefault('ambiguous_aliases', set()).add(alias)
+    decisions = state / 'confirmed_customer_lines.json'
+    if decisions.exists():
+        approved = json.loads(decisions.read_text())
+        for customer in customers:
+            customer['confirmed_lines'] = {tuple(row[:4]) for row in approved if row[4] == customer['code']}
     return customers
 
 

@@ -15,7 +15,9 @@ def group_estimate(quote, customers, aliases=None):
         if manager:
             excluded.append(dict(line, manager=manager, reason='오늘의집 담당 건으로 제외'))
             continue
-        result = resolve(line.get('note', ''), customers, aliases)
+        identity = (quote.get('file_key'), quote.get('source_sha256'), str(line.get('no')), line.get('note'))
+        confirmed = [c for c in customers if identity in c.get('confirmed_lines', ())]
+        result = resolve(line.get('note', ''), confirmed or customers, aliases)
         if result['code'] is None:
             reviews.append(dict(no=line.get('no'), note=line.get('note', ''), reason=result['reason'], candidates=result['candidates']))
             continue
