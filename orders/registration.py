@@ -7,6 +7,13 @@ import unicodedata
 _MANAGER = re.compile(r'^\s*(이종흠|김원경|변소영|이종험|김문경|변도연)(?:\s*/\s*|\s+)(?=[가-힣A-Za-z0-9㈜(])')
 
 
+_KAIROS = re.compile(r'(?<!\w)카이로스[0-9]*(?!\w)')
+
+
+def kairos_customer(note):
+    return bool(_KAIROS.search(unicodedata.normalize('NFKC', note or '')))
+
+
 def excluded_manager(note):
     match = _MANAGER.match(unicodedata.normalize('NFKC', note or ''))
     return match.group(1) if match else None

@@ -80,6 +80,10 @@ def sync():
                         row[12]=previous[12] if previous and previous[:12]==row[:12] and previous[13:]==row[13:] else stamp
                     db.execute('insert into entries(tab,k,v) values(?,?,?) on conflict(tab,k) do update set v=excluded.v',
                                (tab,key,json.dumps(row,ensure_ascii=False)))
+            source_versions={(q['file_key'],q['source_sha256']) for q in quotes}
+            superseded=[key for key, in db.execute('select k from entries where tab=?',(ORDERS,))
+                        if tuple(key.split('|')[:2]) in source_versions and key not in orders]
+            meta(db,'superseded',superseded)
             meta(db,'latest',latest.get('at'))
             meta(db,'last_source',last_source)
             meta(db,'worker_event',events.get('@worker',[])[-1:] )

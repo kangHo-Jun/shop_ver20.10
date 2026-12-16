@@ -28,10 +28,11 @@ def state():
         for v,n in db.execute('select v,remote_row from entries where tab=? order by remote_row',(LINES,)):
             r=json.loads(v)
             if n:detail.setdefault(r[3],n)
+        superseded=set(m.pop('superseded',[]))
         rows=[]
         for v,n in db.execute('select v,remote_row from entries where tab=?',(ORDERS,)):
             r=json.loads(v)
-            if ignored_original(r[1],r[2],r[0]):continue
+            if r[0] in superseded or ignored_original(r[1],r[2],r[0]):continue
             rows.append(dict(id=r[0],day=r[1],num=r[2],customer=r[3],count=r[5],status=r[6],reason=r[7],slip=r[8],total=r[11],
                              at=r[12],url=link(ORDERS,n) if n else None,items=link(LINES,detail[r[0]]) if r[0] in detail else None))
     finally:db.close()

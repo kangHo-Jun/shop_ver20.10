@@ -26,7 +26,7 @@ def records(quotes,rejected,customers,latest,attempts,events):
         for label,entries in [('제외',group['excluded']),('미식별',group['reviews'])]:
             reasons={e['no']:e['reason'] for e in entries}
             items=[dict(l,reason=reasons[l['no']]) for l in q['lines'] if l['no'] in reasons]
-            if items: parts.append((label,'','',items, '오늘의집 담당 건' if label=='제외' else '거래처 확인 필요'))
+            if items: parts.append((label,'','',items, '오늘의집 제외 대상' if label=='제외' else '거래처 확인 필요'))
         for code,name,grade,items,reason in parts:
             key=stem+'|'+code
             identity=q['file_key']+'|'+q['source_sha256']+'|'+code

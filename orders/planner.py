@@ -1,6 +1,6 @@
 """Build a review-only grouping from one preserved estimate."""
 from .customers import resolve
-from .registration import excluded_manager, order_defaults
+from .registration import excluded_manager, kairos_customer, order_defaults
 
 
 def group_estimate(quote, customers, aliases=None):
@@ -9,6 +9,9 @@ def group_estimate(quote, customers, aliases=None):
     excluded = []
     for line in quote['lines']:
         manager = excluded_manager(line.get('note'))
+        if kairos_customer(line.get('note')):
+            excluded.append(dict(line, manager=manager, reason='오늘의집 고객 카이로스 제외'))
+            continue
         if manager:
             excluded.append(dict(line, manager=manager, reason='오늘의집 담당 건으로 제외'))
             continue
