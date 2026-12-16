@@ -24,6 +24,7 @@ REPORT_PY = sys.executable
 REPORT = Path(__file__).resolve().parent / 'orders/report_check.py'
 STATE = Path.home() / 'Library/Application Support/DaesanYoungrimOrders'
 SHEET = '1oEyPMkRxIOKZ8DTS7KnwwSpxftgYO4HSIR1S06Pl2Kk'
+CLOSED_ESTIMATES = {'261216-035'}
 HOLD = {'261215-140', '261127-083'}
 SAVED = {'261215-082': '20261215-33'}
 sys.path.append(str(ERP))
@@ -193,6 +194,8 @@ def run(check=False):
         known = None
         for q in quotes:
             num = q.get('estimate_number','')
+            if num in CLOSED_ESTIMATES:
+                continue
             if not re.fullmatch(r'\d{6}-\d+', num) or num not in q['file_key'] or num in HOLD or num in SAVED:
                 results.append([num,SAVED.get(num,'보류')]); continue
             history = db.execute("select distinct version from attempts where id like ?", ('%|'+num+'|%',)).fetchall()
