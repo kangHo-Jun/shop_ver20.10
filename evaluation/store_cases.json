@@ -1,0 +1,14 @@
+[
+  {"id":"official","note":"강담당 / 예시목재 매장 3층","status":"match","code":"001"},
+  {"id":"alias","note":"예목 두께변경","status":"match","code":"001"},
+  {"id":"nonstore","note":"예시목재 특판","status":"exclude"},
+  {"id":"mixed-team-alias","note":"예시","status":"review"},
+  {"id":"unknown-team","note":"예시건축","status":"review"},
+  {"id":"inactive","note":"예시상사","status":"review"},
+  {"id":"site-only","note":"교육관 안방","status":"review"},
+  {"id":"unlinked","note":"미연결","status":"review"},
+  {"id":"word-boundary","note":"예목안방","status":"review"},
+  {"id":"blank","note":"","status":"review"},
+  {"id":"manager-first","note":"김원경 / 예목","status":"exclude"},
+  {"id":"kairos","note":"카이로스2 5T","status":"exclude"}
+]
