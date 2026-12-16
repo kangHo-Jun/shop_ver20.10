@@ -9,12 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from orders.customers import from_lookup
 
 
-def main():
+def read_snapshot():
     from mac_orders import ERP, SHEET
     from gsheet import session, API
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('output', type=Path)
-    args = parser.parse_args()
     client = session()
     url = f'{API}/{SHEET}'
     res = client.get(url, params={'fields':'sheets(properties(sheetId,title))'}, timeout=45)
@@ -30,10 +27,18 @@ def main():
     customers = from_lookup(json.loads((ERP/'customers_lookup.json').read_text()))
     if not pairs or not customers:
         raise ValueError('평가 자료가 비어 있음')
+    return dict(customers=customers, aliases=pairs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    snapshot = read_snapshot()
     os.umask(0o077)
     with args.output.open('x') as out:
-        json.dump(dict(customers=customers, aliases=pairs), out, ensure_ascii=False)
-    print(f'거래처 {len(customers)}개 · 별칭 {len(pairs)}쌍')
+        json.dump(snapshot, out, ensure_ascii=False)
+    print(f'거래처 {len(snapshot["customers"])}개 · 별칭 {len(snapshot["aliases"])}쌍')
 
 
 if __name__ == '__main__':
