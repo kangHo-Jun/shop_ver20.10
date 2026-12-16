@@ -58,7 +58,13 @@ if (await inspect(true) !== "Ai") {
   }, selector);
   if (!exact) throw Error("선택 전표 확인 필요");
   await page.click('role:button[name="진행상태변경 "]');
-  await page.click('role:link[name="Ai"]');
+  await page.evaluate(() => {
+    const actions = Array.from(document.querySelectorAll('.dropdown-menu a'))
+      .filter(a => a.offsetWidth && a.innerText.trim() === 'Ai');
+    if (actions.length !== 1) throw Error("진행상태 Ai 메뉴 확인 필요");
+    actions[0].setAttribute('data-yr-status-action','ai');
+  });
+  await page.click('.dropdown-menu a[data-yr-status-action="ai"]');
   await page.waitForFunction(v => Array.from(document.querySelectorAll("tr")).some(row =>
     Array.from(row.cells).some(c => c.innerText.trim() === v) &&
     Array.from(row.cells).some(c => c.innerText.trim() === "Ai")), voucher);

@@ -27,6 +27,11 @@ def records(quotes,rejected,customers,latest,attempts,events):
             reasons={e['no']:e['reason'] for e in entries}
             items=[dict(l,reason=reasons[l['no']]) for l in q['lines'] if l['no'] in reasons]
             if items: parts.append((label,'','',items, ' / '.join(dict.fromkeys(reasons.values())) if label=='제외' else '거래처 확인 필요'))
+        held = defaultdict(list)
+        for item in group['held_items']:
+            held[item['customer']['code']].append(item)
+        for customer_code, items in held.items():
+            parts.append(('품목보류-'+customer_code, items[0]['customer']['name'], '', items, '원본 품목코드 미기재'))
         for code,name,grade,items,reason in parts:
             key=stem+'|'+code
             identity=q['file_key']+'|'+q['source_sha256']+'|'+code
@@ -39,6 +44,7 @@ def records(quotes,rejected,customers,latest,attempts,events):
             if code=='제외':state='제외'
             elif result and state=='확인필요' and len(result)>1:reason=result[1]
             if state=='등록대상없음':state='제외'
+            if code.startswith('품목보류-'):state,reason='보류','원본 품목코드 미기재'
             slip=''
             history=[e for e in events.get(key,[]) if e[1]!='조회 종료']
             sent=[e for e in history if e[1]=='ERP 전송']
@@ -66,13 +72,15 @@ def records(quotes,rejected,customers,latest,attempts,events):
                 import re
                 tier=re.search(r'(?<!\d)([123])\s*단가',grade)
                 mult={'1':1.027,'2':1.16,'3':1.25}[tier[1]] if price!='' and tier else ''
-                lines[line_id]=[line_id,day,num,identity,l['no'],l.get('note',''),name,code if name else '',
+                if code.startswith('품목보류-'):
+                    line_id=q['file_key']+'|'+q['source_sha256']+'|'+l['customer']['code']+'|'+str(l['no'])
+                lines[line_id]=[line_id,day,num,identity,l['no'],l.get('note',''),name,code.removeprefix('품목보류-') if name else '',
                     l.get('generated_code',''),b.get('PROD_CD',''),l.get('generated_name') or l.get('item',''),
                     l.get('spec',''),l.get('quantity',''),l.get('unit_price',''),grade,mult,price,supply,vat,state,l.get('reason',reason),slip]
             complete_sum=len(totals)==len(items) and bool(items)
             sums=[sum(x[n] for x in totals) for n in (0,1)]
             ai=next((e[0] for e in reversed(history) if e[1]=='완료'),'')
-            orders[identity]=[identity,day,num,name,code if name else '',len(items),state,reason,slip,
+            orders[identity]=[identity,day,num,name,code.removeprefix('품목보류-') if name else '',len(items),state,reason,slip,
                 *(sums+[sum(sums)] if complete_sum else ['','','']), '',sent_at,ai,
                 '\n'.join(e[0]+' '+e[1] for e in history[-30:])]
     for r in rejected:
