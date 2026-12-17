@@ -73,7 +73,7 @@ def test_worker_links_two_estimates_to_one_voucher(monkeypatch,tmp_path):
     monkeypatch.setattr(worker,'sheets',lambda:lambda sheet:[['NEW','품목']] if sheet=='Sheet1!O5:P' else [])
     monkeypatch.setattr(worker,'operational_batches',lambda rows:(quotes,[]))
     monkeypatch.setattr(worker,'wait_api',lambda:None)
-    monkeypatch.setattr(worker,'ensure_products',lambda db,items:items)
+    monkeypatch.setattr(worker,'ensure_products',lambda db,items,required,failures:items)
     monkeypatch.setattr(worker,'report',lambda *args:None)
     slip=worker.datetime.now(worker.SEOUL).strftime('%Y%m%d')+'-1'
     new=[]
@@ -91,3 +91,51 @@ def test_worker_links_two_estimates_to_one_voucher(monkeypatch,tmp_path):
     assert edits[0][:2]==(slip,'우리매장')
     with sqlite3.connect(tmp_path/'orders.sqlite') as db:
         assert db.execute('select count(*) from attempts where slip=?',(slip,)).fetchone()[0]==2
+
+
+def test_partial_order_only_sends_verified_rows_and_resumes(monkeypatch, tmp_path):
+    import json
+    import sqlite3
+    import mac_orders as worker
+    import item_register
+    import erp_api
+    from dashboard.history import records
+    from orders.source_rows import load_portions
+    from orders import report_check
+
+    (tmp_path/'customers_lookup.json').write_text(json.dumps([['A','소망','매장','','3단가']]))
+    (tmp_path/'customer_aliases.json').write_text('[]')
+    quote = dict(file_key='2026-12-16_261216-445_산업', source_sha256='v',
+                 estimate_number='261216-445', estimate_date='2026-12-16',
+                 lines=[dict(no=str(i), note='소망' if i < 3 else '', quantity='1',
+                             generated_code=code, generated_name=code, unit_price='1000')
+                        for i, code in enumerate(['ONE','TWO','THREE'], 1)])
+    monkeypatch.setattr(worker, 'STATE', tmp_path)
+    monkeypatch.setattr(worker, 'ERP', tmp_path)
+    monkeypatch.setattr(worker, 'open_now', lambda: True)
+    monkeypatch.setattr(worker, 'operational_batches', lambda rows: ([quote], []))
+    monkeypatch.setattr(worker, 'sheets', lambda: lambda s: [['ONE','ONE'],['TWO','TWO']] if s=='Sheet1!O5:P' else [])
+    monkeypatch.setattr(worker, 'wait_api', lambda: None)
+    monkeypatch.setattr(worker, 'report', lambda *args: None)
+    monkeypatch.setattr(worker, 'duplicate_check', lambda q,items,date,managed: next(iter(managed),None))
+    monkeypatch.setattr(erp_api, 'REAL', True)
+    catalog = {'ONE':dict(name='ONE',status='1'), 'TWO':dict(name='다른 규격',status='1')}
+    monkeypatch.setattr(item_register, 'api_lookup', lambda codes: catalog)
+    sent = []
+    slip = worker.datetime.now(worker.SEOUL).strftime('%Y%m%d')+'-7'
+    def submit(kind, payload):
+        sent.extend(x['BulkDatas']['PROD_CD'] for x in payload['SaleOrderList'])
+        return 200, {'Data':dict(SlipNos=[slip], FailCnt=0, SuccessCnt=1)}
+    monkeypatch.setattr(erp_api,'send_one',submit)
+    monkeypatch.setattr(report_check,'edit_order',lambda slip,name,items: sent.extend(i['PROD_CD'] for i in items))
+    summary = worker.run()
+    with sqlite3.connect(tmp_path/'orders.sqlite') as db:
+        attempts = {k:(v,s,n) for k,v,s,n in db.execute('select * from attempts')}
+        customers = worker.operational_customers(tmp_path,tmp_path)
+        _, detail = records([quote], [], customers, summary, attempts, {}, load_portions(db))
+    assert {row[4]:row[19] for row in detail.values()} == {'1':'등록 완료','2':'보류','3':'보류'}
+    assert sent == ['ONE']
+    catalog['TWO']['name'] = 'TWO'
+    worker.run()
+    worker.run()
+    assert sent == ['ONE','TWO']

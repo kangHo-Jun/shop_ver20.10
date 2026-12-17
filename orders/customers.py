@@ -19,6 +19,12 @@ def from_lookup(rows):
 
 def operational_customers(erp, state):
     customers = from_lookup(json.loads((erp / 'customers_lookup.json').read_text()))
+    from .store_sync import SNAPSHOT
+    snapshot = state / SNAPSHOT
+    if snapshot.exists():
+        stores = from_lookup(json.loads(snapshot.read_text())['rows'])
+        codes = {c['code'] for c in stores}
+        customers = [c for c in customers if c['team'] != '매장' and c['code'] not in codes] + stores
     pairs = json.loads((state / 'customer_aliases.json').read_text())
     by_name = {}
     for customer in customers:

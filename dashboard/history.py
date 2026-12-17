@@ -22,9 +22,34 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None):
     orders,lines={},{}
     for q in quotes:
         num=q['estimate_number']; day=q.get('estimate_date',''); stem=q['file_key'].rsplit('_',1)[-1]+'|'+num
-        group=preview_prices(group_estimate(q,customers))
-        parts=[(o['portion'],o['customer']['name'],o['customer'].get('grade',''),o['lines'],'') for o in split_orders(q,group['orders'],portions or {})]
-        for label,entries in [('제외',group['excluded']),('미식별',group['reviews'])]:
+        group = preview_prices(group_estimate(q, customers, portions=portions))
+        parts = []
+        for order in split_orders(q, group['orders'], portions or {}):
+            customer = order['customer']
+            hold_token = '품목보류-' + customer['code']
+            hold = results.get(stem + '|' + hold_token, [])
+            reasons = hold[2] if len(hold) >= 4 and hold[3] == q['source_sha256'] else {}
+            if stem + '|' + order['portion'] in attempts:
+                reasons = {}
+            ready, pending = [], []
+            for line in order['lines']:
+                reason = reasons.get(str(line['no']))
+                if reason:
+                    pending.append(dict(line, reason=reason))
+                else:
+                    ready.append(line)
+            if ready:
+                parts.append((order['portion'], customer['name'], customer.get('grade', ''), ready, ''))
+            if pending:
+                parts.append((hold_token, customer['name'], customer.get('grade', ''), pending, hold[1]))
+        duplicates = defaultdict(list)
+        for entry in group['excluded']:
+            if entry.get('duplicate_customer'):
+                duplicates[entry['duplicate_customer']].append(entry)
+        for customer_code, entries in duplicates.items():
+            parts.append((customer_code, entries[0]['duplicate_name'], '', entries, entries[0]['reason']))
+        exclusions = [e for e in group['excluded'] if not e.get('duplicate_customer')]
+        for label,entries in [('제외',exclusions),('미식별',group['reviews'])]:
             reasons={e['no']:e['reason'] for e in entries}
             items=[dict(l,reason=reasons[l['no']]) for l in q['lines'] if l['no'] in reasons]
             if items: parts.append((label,'','',items, ' / '.join(dict.fromkeys(reasons.values())) if label=='제외' else '거래처 확인 필요'))
@@ -39,9 +64,12 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None):
             result=results.get(key) or results.get(num) or []
             state=result[0] if result else '접수'
             if num in HOLD: state='보류'; reason='지정 보류 견적'
-            if state=='확인필요' and not reason and group['reviews']:
-                reason='동일 견적에 거래처 미식별 행이 있습니다'
-            if code=='미식별' and group['status']=='미리보기':state='보류'
+            if code == '미식별':
+                state = '보류'
+            elif result and state == '보류' and len(result) > 1:
+                reason = result[1]
+            elif state == '확인필요' and group['reviews'] and not reason and len(result) == 1:
+                state = '등록 대기'
             if code=='제외':state='제외'
             elif result and state=='확인필요' and len(result)>1:reason=result[1]
             if state=='등록대상없음':state='제외'
@@ -50,7 +78,8 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None):
             history=[e for e in events.get(key,[]) if e[1]!='조회 종료']
             sent=[e for e in history if e[1]=='ERP 전송']
             sent_at=sent[-1][0] if sent else ''
-            payload=[x['BulkDatas'] for x in sent[-1][2].get('SaleOrderList',[])] if sent else []
+            pricing = [e for e in history if e[1] in ('ERP 전송', 'ERP 단가 수정 확인')]
+            payload = [x['BulkDatas'] for x in pricing[-1][2].get('SaleOrderList', [])] if pricing else []
             attempt=attempts.get(key)
             if attempt and attempt[0]==q['source_sha256']:
                 state,slip=attempt[1:]
@@ -72,6 +101,8 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None):
             user_excluded = key in EXCLUDED_ORDERS and not attempt
             if user_excluded:
                 state,reason='제외','사용자 지정 등록 제외'
+            if items[0].get('duplicate_customer') and not attempt:
+                state,reason,slip='제외',items[0]['reason'],''
             totals=[]
             for i,l in enumerate(items):
                 b=payload[i] if i<len(payload) else {}
@@ -85,11 +116,14 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None):
                 import re
                 tier=re.search(r'(?<!\d)([123])\s*단가',grade)
                 mult={'1':1.027,'2':1.16,'3':1.25}[tier[1]] if price!='' and tier else ''
-                if code.startswith('품목보류-'):
+                if code.startswith('품목보류-') and num == '261216-035':
                     line_id=q['file_key']+'|'+q['source_sha256']+'|'+l['customer']['code']+'|'+str(l['no'])
+                line_reason = reason if user_excluded or closed_unmatched or existing_slip or state=='등록 완료' else l.get('reason',reason)
+                if l.get('product_reason') and not b.get('PROD_CD'):
+                    line_reason = ' / '.join(filter(None, (line_reason, l['product_reason'])))
                 lines[line_id]=[line_id,day,num,identity,l['no'],l.get('note',''),name,code.split('~')[0].removeprefix('품목보류-') if name else '',
-                    l.get('generated_code',''),b.get('PROD_CD',l.get('confirmed_code','')),l.get('generated_name') or l.get('item',''),
-                    l.get('spec',''),l.get('quantity',''),l.get('unit_price',''),grade,mult,price,supply,vat,state,(reason if user_excluded or closed_unmatched or existing_slip or state=='등록 완료' else l.get('reason',reason)),slip]
+                    l.get('generated_code',''),b.get('PROD_CD') or l.get('confirmed_code') or l.get('final_code',''),l.get('generated_name') or l.get('item',''),
+                    l.get('spec',''),l.get('quantity',''),l.get('unit_price',''),grade,mult,price,supply,vat,state,line_reason,slip]
             complete_sum=len(totals)==len(items) and bool(items)
             sums=[sum(x[n] for x in totals) for n in (0,1)]
             ai=next((e[0] for e in reversed(history) if e[1]=='완료'),'')

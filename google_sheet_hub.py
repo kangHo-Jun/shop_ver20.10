@@ -14,25 +14,32 @@ from config import config
 from logging_config import logger
 
 
+def erp_code_length(code):
+    """ERP 품목코드 길이. ASCII 1칸, 한글 등 비ASCII 2칸."""
+    return sum(1 if c.isascii() else 2 for c in code)
+
+
 def shorten_estimate_code(code):
     """초과분만 생략한다. 숫자와 사양을 보존할 수 없으면 검토 대상으로 남긴다."""
-    if len(code) <= 20:
+    if erp_code_length(code) <= 20:
         return code
 
     # 구분자를 먼저 빼고, 필요할 때만 영림 브랜드 접두사를 생략한다.
-    short = re.sub(r"[-_\s]", "", code, count=len(code) - 20)
-    if len(short) > 20 and short.startswith("Y"):
+    short = re.sub(r"[-_\s]", "", code, count=erp_code_length(code) - 20)
+    if erp_code_length(short) > 20:
+        short = short.replace("바스토퍼", "STP", 1)
+    if erp_code_length(short) > 20 and short.startswith("Y"):
         short = short[1:]
-    if len(short) > 20:
+    if erp_code_length(short) > 20:
         # 연동 문틀의 A3C, N3C, F3C 등에서 재질과 연동 수를 남긴다.
         short = re.sub(r"([ANF]\d+)C(?=\d)", r"\1", short, count=1)
 
     # 긴 한글 품목 설명은 양 끝을 남기고 가운데만 줄인다.
-    while len(short) > 20:
+    while erp_code_length(short) > 20:
         word = max(re.finditer(r"[가-힣]{3,}", short), key=lambda m: len(m[0]), default=None)
         if word is None:
             return ""
-        remove = min(len(short) - 20, len(word[0]) - 2)
+        remove = min((erp_code_length(short) - 20 + 1) // 2, len(word[0]) - 2)
         start = word.start() + (len(word[0]) - remove + 1) // 2
         short = short[:start] + short[start + remove:]
     return short
@@ -374,7 +381,7 @@ class GoogleSheetHub:
         codes = [str(row[14] or "").strip() if len(row) > 14 else "" for row in rows]
         aliases = {}
         if doc_type == "estimate":
-            aliases = {code: shorten_estimate_code(code) for code in codes if len(code) > 20}
+            aliases = {code: shorten_estimate_code(code) for code in codes if erp_code_length(code) > 20}
         conflicts = {code for code, alias in aliases.items() if not alias}
         for code in conflicts:
             logger.warning("[SheetHub] 규격·모델 보존 축약 불가: %s / %s", code, joined_files)

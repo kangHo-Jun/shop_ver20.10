@@ -38,15 +38,18 @@ async function openVoucher() {
 async function contents() {
   return page.evaluate(selector => {
     const table=document.querySelector(selector);
-    return [...table.rows].map(row=>Object.fromEntries([...row.cells].map(c=>[c.dataset.columnid,c.innerText.trim()])))
+    return [...table.tBodies[0].rows].map(row=>Object.fromEntries([...row.cells].map(c=>[c.dataset.columnid,c.innerText.trim()])))
       .filter(r=>r.prod_cd).map(r=>[r.prod_cd,r.prod_des,r.qty,r.price,r.supply_amt,r.vat_amt,r.remarks]);
   }, grid);
 }
 
 async function fillCell(key, field, value) {
-  const cell = grid+' td[data-key="'+key+'"][data-columnid="'+field+'"]';
-  await page.click(cell);
-  const input = 'input[data-cid="'+field+'"]:focus';
+  const cell = grid+' tbody tr[data-key="'+key+'"] td[data-columnid="'+field+'"]';
+  // Tab may already have opened the editor. A second click can focus its lookup button.
+  const input = cell + ' input[data-cid="'+field+'"]';
+  if (!await page.evaluate(sel => !!document.querySelector(sel)?.offsetWidth, input)) {
+    await page.click(cell);
+  }
   await page.waitForSelector(input);
   await page.fill(input,String(value));
   await page.press(input,field==="prod_cd" ? "Enter" : "Tab");
@@ -69,7 +72,7 @@ const original = await contents();
 for (const b of lines) {
   if (b.CUST!==lines[0].CUST || b.IO_DATE!==date.replace(/\//g,"")) throw Error("일자·거래처 불일치");
   const key = await page.evaluate(selector=>{
-    const empty=[...document.querySelector(selector).rows].find(r=>{
+    const empty=[...document.querySelector(selector).tBodies[0].rows].find(r=>{
       const cell=r.querySelector('td[data-columnid="prod_cd"]');
       return cell?.offsetWidth && !cell.innerText.trim();
     });
@@ -77,6 +80,13 @@ for (const b of lines) {
     return empty.dataset.key;
   },grid);
   await fillCell(key,"prod_cd",b.PROD_CD);
+  // Ecount replaces the edited row after the product lookup finishes.
+  await page.waitForFunction(({grid,key,code}) =>
+    [...document.querySelector(grid).rows].some(row =>
+      row.dataset.key === key &&
+      row.querySelector('td[data-columnid="prod_cd"]')?.innerText.trim() === code &&
+      row.querySelector('td[data-columnid="prod_des"]')?.innerText.trim()
+    ), {grid,key,code:b.PROD_CD}, {timeout:10000});
   await fillCell(key,"qty",b.QTY);
   await fillCell(key,"price",b.PRICE);
 }

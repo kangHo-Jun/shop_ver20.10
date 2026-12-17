@@ -48,18 +48,27 @@ def compare_name(value):
 
 
 def sheet_items(order, known, review):
-    from google_sheet_hub import shorten_estimate_code
+    from google_sheet_hub import erp_code_length, shorten_estimate_code
     lines = []
     for line in order['lines']:
         original = str(line.get('generated_code', '')).strip()
         code = shorten_estimate_code(original)
-        name = compare_name(line.get('generated_name', ''))
-        if not code or not name or original in review or known.get(code) != {name}:
+        product_name = line.get('generated_name', '').strip()
+        if line.get('product_reason'):
+            raise ValueError(line['product_reason'])
+        if not code:
+            code = line.get('final_code', '')
+            product_name = line.get('catalog_name') or product_name
+            if not code or erp_code_length(code) > 20 or not product_name or code in review:
+                raise ValueError('보완 품목코드 확인 필요')
+            if known.get(code) and known[code] != {compare_name(product_name)}:
+                raise ValueError('보완 품목코드 시트 충돌')
+        elif not product_name or original in review or known.get(code) != {compare_name(product_name)}:
             raise ValueError('최종 품목코드·품명 확인 필요')
         qty = Decimal(str(line['quantity']).replace(',', ''))
         if not qty.is_finite() or qty <= 0 or line['preview_unit_price'] <= 0:
             raise ValueError('수량·단가 확인 필요')
-        lines.append((code, line['generated_name'].strip(), qty, line['preview_unit_price']))
+        lines.append((code, product_name, qty, line['preview_unit_price']))
     return lines
 
 
@@ -68,37 +77,74 @@ def wait_api():
     time.sleep(max(0,11-time.time()+erp_api.load_state().get('last_save_at',0)))
 
 
-def ensure_products(db,lines):
+def ensure_products(db, lines, required=(), failures=None):
+    """Register eligible codes and return only ERP-verified items, in source order."""
     from item_register import api_lookup
     import erp_api
     if not erp_api.REAL:
         raise RuntimeError('운영 환경 확인 필요')
+    from google_sheet_hub import erp_code_length
+    if any(not code or erp_code_length(code) > 20 for code, *_ in lines):
+        raise ValueError("ERP 품목코드 길이 확인 필요")
+    errors = {}
+    names = {}
+    for code, name, _, _ in lines:
+        if compare_name(names.setdefault(code, name)) != compare_name(name):
+            errors[code] = '동일 코드 품명 충돌'
     wait_api()
-    products = api_lookup(list(dict.fromkeys(x[0] for x in lines)))
-    missing = {code:name for code,name,qty,price in lines if code not in products}
-    for code,name,_,_ in lines:
-        if code in products and (products[code]['status'] not in ('1','Y','active') or
-                                 compare_name(products[code]['name']) != compare_name(name)):
-            raise ValueError('ERP 기존 품목코드·규격 충돌')
+    products = api_lookup(list(names))
+    missing = {}
+    for code, name in names.items():
+        if code in products or code in errors:
+            continue
+        if code in required:
+            errors[code] = 'ERP 기존 품목 재조회 필요'
+        elif db.execute('select 1 from item_attempts where code=?', (code,)).fetchone():
+            errors[code] = '신규 품목 저장 여부 확인 필요'
+        else:
+            missing[code] = name
     if missing:
-        if any(db.execute('select 1 from item_attempts where code=?',(code,)).fetchone() for code in missing):
-            raise ValueError('신규 품목 저장 여부 확인 필요')
         wait_api()
         if not open_now():
             raise ValueError('다음 운영시간 대기')
         with db:
-            db.executemany('insert into item_attempts values (?)',[(code,) for code in missing])
-        erp_api.send_one('item', {'ProductList':[{'BulkDatas':{'PROD_CD':c,'PROD_DES':n}}
-                                                 for c,n in missing.items()]})
+            db.executemany('insert into item_attempts values (?)', [(code,) for code in missing])
+        erp_api.send_one('item', {'ProductList': [
+            {'BulkDatas': {'PROD_CD': code, 'PROD_DES': name}} for code, name in missing.items()
+        ]})
         wait_api()
         products.update(api_lookup(list(missing)))
     result = []
     for code, name, qty, price in lines:
+        if code in errors:
+            continue
         product = products.get(code, {})
-        if product.get('status') not in ('1','Y','active') or compare_name(product.get('name','')) != compare_name(name):
-            raise ValueError('ERP 품목 등록 또는 동일 품목 확인 필요')
-        result.append((code, product['name'], qty, price))
+        if product.get('status') not in ('1', 'Y', 'active'):
+            errors[code] = 'ERP 품목 등록·사용 상태 확인 필요'
+        elif compare_name(product.get('name', '')) != compare_name(name):
+            errors[code] = 'ERP 기존 품목코드·규격 충돌'
+        else:
+            result.append((code, product['name'], qty, price))
+    if failures is None and errors:
+        raise ValueError(next(iter(errors.values())))
+    if failures is not None:
+        failures.update(errors)
     return result
+
+
+def validated_lines(order, known, review, held):
+    lines, items = [], []
+    for line in order['lines']:
+        try:
+            if 'preview_unit_price' not in line:
+                raise ValueError(line.get('price_review_reason', '단가 확인 필요'))
+            item, = sheet_items({'lines': [line]}, known, review)
+        except (ValueError, InvalidOperation, KeyError) as exc:
+            held[str(line['no'])] = str(exc) or '품목·수량 확인 필요'
+            continue
+        lines.append(line)
+        items.append(item)
+    return lines, items
 
 
 def report(mode, target, arg):
@@ -118,7 +164,15 @@ def duplicate_check(quote, items, today, managed_slips=()):
     end = max(next_month - timedelta(days=1), today + timedelta(days=6))
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'orders.xlsx'
-        report('report', path, f'{start}/{end}')
+        # Retrying a report download is safe even when the browser lost its session.
+        try:
+            report('report', path, f'{start}/{end}')
+        except subprocess.CalledProcessError:
+            path = Path(tmp) / 'orders-retry.xlsx'
+            try:
+                report('report', path, f'{start}/{end}')
+            except subprocess.SubprocessError as exc:
+                raise ValueError('ERP 주문현황 조회 실패 · 다음 실행에서 재조회') from exc
         book = load_workbook(path, read_only=True, data_only=True)
         try:
             ws = book.active
@@ -204,7 +258,7 @@ def append_order(db, key, version, slip, payload, customer):
     return slip
 
 
-def run(check=False):
+def run(check=False, *, sync_stores=False):
     from collections import defaultdict
     if not check and not open_now():
         return {'status':'휴무 또는 운영시간 외'}
@@ -215,10 +269,22 @@ def run(check=False):
             if not check:
                 record(STATE,key,stage,data)
         observe('@worker','조회 시작')
+        if sync_stores and not check:
+            from orders.store_sync import refresh
+            try:
+                refresh(STATE, ERP)
+            except Exception as exc:
+                print('매장 거래처 동기화 지연', type(exc).__name__, flush=True)
+                record(STATE,'@store','동기화 지연',{'type':type(exc).__name__})
+            if not open_now():
+                observe('@worker','조회 종료')
+                return {'status':'운영시간 종료'}
         read = sheets()
         quotes, rejected = operational_batches(read('견적접수!A:D'))
         if not check:
             preserve(STATE,quotes)
+        from orders.product_codes import prepare_products
+        quotes = prepare_products(quotes, ERP)
         customers = operational_customers(ERP, STATE)
         db = sqlite3.connect(STATE/'orders.sqlite')
         db.execute('create table if not exists attempts(id text primary key, version text, status text, slip text)')
@@ -237,12 +303,16 @@ def run(check=False):
             history = db.execute("select distinct version from attempts where id like ?", ('%|'+num+'|%',)).fetchall()
             if any(version != q['source_sha256'] for (version,) in history):
                 results.append([num,'이미 처리한 견적의 변경본 확인 필요']); continue
-            preview = preview_prices(group_estimate(q, customers))
+            preview = preview_prices(group_estimate(q, customers, portions=portions))
+            if preview['reviews']:
+                stem = q['file_key'].rsplit('_', 1)[-1] + '|' + num
+                results.append([stem + '|미식별', '보류', '거래처 확인 필요'])
             if preview['status'] != '미리보기':
                 results.append([num,preview['status']]); continue
             for order in split_orders(q,preview['orders'],portions):
                 cust = order['customer']
                 key = '|'.join((q['file_key'].rsplit('_',1)[-1],num,order['portion']))
+                held = {}
                 old = db.execute('select status,slip from attempts where id=?',(key,)).fetchone()
                 try:
                     if old:
@@ -256,10 +326,9 @@ def run(check=False):
                     if '|'.join((q['file_key'].rsplit('_',1)[-1],num,cust['code'])) in EXCLUDED_ORDERS:
                         results.append([key,'제외','사용자 지정 등록 제외'])
                         continue
-                    if order['price_status'] != '미리보기':
-                        raise ValueError('단가 확인 필요')
-                    if check:
-                        results.append([key,'미리보기']); continue
+                    if cust.get('team', '').strip() != '매장':
+                        results.append([key, '보류', '매장 담당팀 확인 필요'])
+                        continue
                     if known is None:
                         known = defaultdict(set)
                         for r in read('Sheet1!O5:P'):
@@ -268,7 +337,12 @@ def run(check=False):
                             if len(r)==2: known[str(r[1])].add(compare_name(r[0]))
                         review = {str(r[16]) for r in read('Sheet10!A:X') if len(r)>16}
                     observe(key,'품목 확인')
-                    items = sheet_items(order,known,review)
+                    lines, items = validated_lines(order, known, review, held)
+                    if not items:
+                        continue
+                    if check:
+                        results.append([key, '미리보기', [line['no'] for line in lines]])
+                        continue
                     today = datetime.now(SEOUL).date()
                     observe(key,'중복 대조')
                     day = today.strftime('%Y%m%d')
@@ -278,7 +352,21 @@ def run(check=False):
                     managed = {slip for oid,slip in db.execute('select id,slip from attempts where slip like ?', (day+'-%',))
                                if oid.split('|')[-1].split('~')[0].removeprefix('품목보류-') == cust['code']}
                     target = duplicate_check(dict(q,_customer=cust['name']),items,today,managed)
-                    items = ensure_products(db,items)
+                    required = {line['final_code'] for line in lines if line.get('catalog_name')}
+                    failures = {}
+                    verified = ensure_products(db, items, required, failures)
+                    ready = []
+                    for line, item in zip(lines, items):
+                        if item[0] in failures:
+                            held[str(line['no'])] = failures[item[0]]
+                        else:
+                            ready.append(line)
+                    if not ready:
+                        continue
+                    if len(verified) != len(ready):
+                        raise ValueError('품목 검증 행 수 불일치')
+                    order = dict(order, lines=ready)
+                    items = verified
                     wait_api()
                     if not open_now():
                         results.append([key,'다음 운영시간 대기']); continue
@@ -300,6 +388,11 @@ def run(check=False):
                     results.append([key,'완료',slip])
                 except (ValueError, InvalidOperation, RuntimeError, subprocess.SubprocessError, SystemExit) as exc:
                     results.append([key,'확인필요',str(exc)[:180]])
+                finally:
+                    if held:
+                        token = '품목보류-' + cust['code']
+                        results.append([key.rsplit('|', 1)[0] + '|' + token, '보류',
+                                        ' / '.join(dict.fromkeys(held.values())), held, q['source_sha256']])
         db.close()
         summary = dict(at=datetime.now(SEOUL).isoformat(),check=check,results=results,rejected=rejected)
         tmp = STATE/'result.tmp'
@@ -315,7 +408,7 @@ if __name__ == '__main__':
     os.umask(0o077)
     checking = parser.parse_args().check
     try:
-        print(json.dumps(run(checking), ensure_ascii=False))
+        print(json.dumps(run(checking, sync_stores=True), ensure_ascii=False))
     except Exception as exc:
         if not checking:
             record(STATE,'@worker','실행 오류',{'type':type(exc).__name__})

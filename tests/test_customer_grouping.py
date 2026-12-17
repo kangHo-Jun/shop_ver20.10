@@ -29,11 +29,13 @@ def test_duplicate_inactive_and_legacy():
 
 def test_pricing_ignores_extra_annotations_and_preserves_input():
     from orders.planner import calculate_unit_price, preview_prices
-    assert calculate_unit_price('167,000', '1단가 -2%') == 171509
-    assert calculate_unit_price('3320', '2단가 -4%/석고,PF 제외') == 3851
-    assert calculate_unit_price('59000', '3단가 +2%') == 73750
+    assert calculate_unit_price('125,000', '1단가') == 128400
+    assert calculate_unit_price('39.9', '3단가') == 0
+    assert calculate_unit_price('167,000', '1단가 -2%') == 171500
+    assert calculate_unit_price('3320', '2단가 -4%/석고,PF 제외') == 3900
+    assert calculate_unit_price('59000', '3단가 +2%') == 73800
     grouped = {'orders': [{'customer': {'grade': '1단가 -2%'}, 'lines': [{'unit_price': '167000'}]}]}
-    assert preview_prices(grouped)['orders'][0]['lines'][0]['preview_unit_price'] == 171509
+    assert preview_prices(grouped)['orders'][0]['lines'][0]['preview_unit_price'] == 171500
     assert 'preview_unit_price' not in grouped['orders'][0]['lines'][0]
 
 
@@ -63,3 +65,51 @@ def test_exclusion_precedes_matching_and_pricing():
     assert defaults['api_fields'] == dict(EMP_CD='002', WH_CD='100', ADD_TXT_04_T='매장')
     assert defaults['expected']['진행상태'] == 'Ai'
     assert group_estimate({'lines': lines[:3]}, CUSTOMERS)['status'] == '등록대상없음'
+
+
+def test_mixed_quote_retains_saved_customer_and_releases_new_matches():
+    quote = dict(file_key='산업', source_sha256='v', lines=[
+        dict(no='1', note='사랑종합목재'),
+        dict(no='2', note='사랑종합목재'),
+        dict(no='3', note='미상'),
+        dict(no='4', note='카이로스'),
+    ])
+    saved = {('산업', 'v', 'A'): [('A', ['1'])]}
+    result = group_estimate(quote, CUSTOMERS, portions=saved)
+    assert result['status'] == '미리보기'
+    assert [(o['customer_code'], [l['no'] for l in o['lines']]) for o in result['orders']] == [
+        ('A', ['1']), ('B', ['2'])]
+    assert [r['no'] for r in result['reviews']] == ['3']
+    assert [r['no'] for r in result['excluded']] == ['4']
+
+
+def test_store_exclusions_and_odi_disambiguation():
+    cs = [dict(code='5638102304',name='(주)오디',team='매장'),
+          dict(code='7121102539',name='오디',team='매장')]
+    notes = ['유쾌청현관','카이카페A','카이 9조','마음디자인 소형','슬로센발코','슬로벽거욕',
+             '공간죽06','이보크전1','모르종각','신우민락1','대산재고용','카이목양사','김은선 / 신우']
+    lines = [dict(no=str(i),note=n) for i,n in enumerate(notes+['오디 실타','오디인테리어','공간디자인','실타상좌'])]
+    g = group_estimate(dict(lines=lines),cs)
+    assert [l['note'] for l in g['excluded']] == notes
+    assert len(g['reviews']) == 3
+    assert [o['customer_code'] for o in g['orders']] == ['5638102304']
+
+
+def test_445_exclude_only_approved_rows_and_revision():
+    numbers = [27, *range(75, 83)]
+    q = dict(file_key='2026-12-16_261216-445_산업',
+             source_sha256='43f4d97deecec5a22f2d7759719fd0ea1a3c1045440cc49a88aba576241c9559',
+             lines=[dict(no=str(i), note='') for i in numbers + [74]])
+    result = group_estimate(q, CUSTOMERS)
+    assert [int(l['no']) for l in result['excluded']] == numbers
+    assert [l['no'] for l in result['reviews']] == ['74']
+    assert not group_estimate(dict(q, source_sha256='another'), CUSTOMERS)['excluded']
+
+
+def test_135_exclusion_applies_to_confirmed_original_only():
+    q = dict(file_key='2026-12-16_261216-135_임업',
+             source_sha256='dc8ab2cf5743c70e930bdd21116abbfced2a02957d0e8699bdb3fc5b45fc5c07',
+             lines=[dict(no='1', note='')])
+    result = group_estimate(q, CUSTOMERS)
+    assert len(result['excluded']) == 1 and not result['reviews'] and not result['orders']
+    assert group_estimate(dict(q, source_sha256='changed'), CUSTOMERS)['reviews']

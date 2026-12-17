@@ -19,7 +19,7 @@ def test_sheet_to_preview():
                  {'code': 'b', 'name': '사랑종합목재', 'grade': '2단가'}]
     result = preview_rows(sheet.rows, customers)
     assert not result['rejected']
-    assert [x['lines'][0]['preview_unit_price'] for x in result['previews'][0]['orders']] == [171509, 3851]
+    assert [x['lines'][0]['preview_unit_price'] for x in result['previews'][0]['orders']] == [171500, 3900]
 
 def test_incomplete_duplicate_and_tampered_batches_are_rejected():
     sheet = Sheet()

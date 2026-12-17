@@ -1,7 +1,7 @@
 """Project ERP results into two Google Sheets tabs; no ERP write access here."""
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from mac_orders import ERP, SHEET, STATE
@@ -31,6 +31,29 @@ def meta(db,k,value):
 
 def readmeta(db):
     return {k:json.loads(v) for k,v in db.execute('select k,v from meta')}
+
+
+def receipt_times(rows, file_keys, previous):
+    """Keep the first Windows archive time for each estimate, including batch uploads."""
+    receipts = dict(previous)
+    for row in rows:
+        if len(row) < 3 or not row[0]:
+            continue
+        try:
+            if isinstance(row[0], (int, float)):
+                stamp = datetime(1899, 12, 30) + timedelta(days=row[0])
+            else:
+                stamp = datetime.fromisoformat(str(row[0]))
+        except (ValueError, OverflowError):
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=SEOUL)
+        at = stamp.astimezone(SEOUL).isoformat(timespec='seconds')
+        for name in str(row[2]).split(','):
+            key = name.strip()
+            if key in file_keys:
+                receipts[key] = min(at, receipts.get(key, at))
+    return receipts
 
 
 def source():
@@ -69,14 +92,22 @@ def sync():
                         if not ignored_original(q.get("estimate_date"),q.get("estimate_number"),k):
                             current.setdefault((k,v),q)
                     quotes=list(current.values())
+        from orders.product_codes import prepare_products
+        quotes = prepare_products(quotes, ERP)
         customers=operational_customers(ERP, STATE)
         portions={}
         if (STATE/'orders.sqlite').exists():
             with sqlite3.connect((STATE/'orders.sqlite').as_uri()+'?mode=ro',uri=True) as ledger:
                 portions=load_portions(ledger)
         orders,lines=records(quotes,rejected,customers,latest,attempts,events,portions)
+        archive = call('GET', '/values/Sheet5!A2:C', params={
+            'valueRenderOption': 'UNFORMATTED_VALUE', 'dateTimeRenderOption': 'SERIAL_NUMBER'
+        }).get('values', [])
+        receipts = receipt_times(archive, {q['file_key'] for q in quotes},
+                                 readmeta(db).get('receipts', {}))
         stamp=now()
         with db:
+            meta(db, 'receipts', receipts)
             for tab,data in [(ORDERS,orders),(LINES,lines)]:
                 for key,row in data.items():
                     old=db.execute('select v from entries where tab=? and k=?',(tab,key)).fetchone()
@@ -115,7 +146,7 @@ def sync():
             for key,encoded in db.execute('select k,v from entries where tab=? order by rowid',(tab,)):
                 row=json.loads(encoded);n=where.get(key)
                 active = orders if tab==ORDERS else lines
-                if row[2]=='261216-035' and tuple(key.split('|')[:2]) in source_versions and key not in active:
+                if tuple(key.split('|')[:2]) in source_versions and key not in active:
                     status_col = 6 if tab==ORDERS else 19
                     row[status_col] = '이전 기록(집계 제외) · ' + row[status_col]
                 if n is None:last+=1;n=last

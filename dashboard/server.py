@@ -29,17 +29,19 @@ def state():
             r=json.loads(v)
             if n:detail.setdefault(r[3],n)
         superseded=set(m.pop('superseded',[]))
+        receipts = m.pop('receipts', {})
         rows=[]
         for v,n in db.execute('select v,remote_row from entries where tab=?',(ORDERS,)):
             r=json.loads(v)
             if r[0] in superseded or ignored_original(r[1],r[2],r[0]):continue
-            rows.append(dict(id=r[0],day=r[1],num=r[2],customer=r[3],count=r[5],status=r[6],reason=r[7],slip=r[8],total=r[11],
+            received = receipts.get(r[0].split('|', 1)[0], '')
+            rows.append(dict(id=r[0],received_at=received,day=r[1],num=r[2],customer=r[3],count=r[5],status=r[6],reason=r[7],slip=r[8],total=r[11],
                              at=r[12],url=link(ORDERS,n) if n else None,items=link(LINES,detail[r[0]]) if r[0] in detail else None))
     finally:db.close()
     latest,attempts,events=source()
     ev=events.get('@worker',[])
     run=ev[-1] if ev else []
-    return dict(rows=sorted(rows,key=lambda x:(x['at'],x['num']),reverse=True),meta=m,today=t.date().isoformat(),open=open_now(t),
+    return dict(rows=sorted(rows,key=lambda x:(x['received_at'],x['num'],x['at']),reverse=True),meta=m,today=t.date().isoformat(),open=open_now(t),
                 next=next_tick.isoformat(),now=t.isoformat(),latest=latest.get('at'),worker=run[:2],
                 active=sorted([(v[-1][0],k,v[-1][1]) for k,v in events.items() if k!='@worker' and not ignored_original(key=k) and run and run[1]=='조회 시작' and v[-1][0]>=run[0]],reverse=True)[:1],
                 ordersUrl=link(ORDERS),linesUrl=link(LINES))
