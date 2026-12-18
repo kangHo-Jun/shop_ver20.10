@@ -94,12 +94,14 @@ def sync():
                     quotes=list(current.values())
         from orders.product_codes import prepare_products
         quotes = prepare_products(quotes, ERP)
-        customers=operational_customers(ERP, STATE)
+        alias_rows = call('GET', '/values/업체별명!A:B').get('values', [])
+        customers=operational_customers(ERP, STATE, alias_rows)
         portions={}
         if (STATE/'orders.sqlite').exists():
             with sqlite3.connect((STATE/'orders.sqlite').as_uri()+'?mode=ro',uri=True) as ledger:
                 portions=load_portions(ledger)
-        orders,lines=records(quotes,rejected,customers,latest,attempts,events,portions)
+        from orders.review import read_reviews
+        orders,lines=records(quotes,rejected,customers,latest,attempts,events,portions,read_reviews(STATE))
         archive = call('GET', '/values/Sheet5!A2:C', params={
             'valueRenderOption': 'UNFORMATTED_VALUE', 'dateTimeRenderOption': 'SERIAL_NUMBER'
         }).get('values', [])
@@ -120,6 +122,8 @@ def sync():
             superseded=[key for key, in db.execute('select k from entries where tab=?',(ORDERS,))
                         if tuple(key.split('|')[:2]) in source_versions and key not in orders]
             meta(db,'superseded',superseded)
+            meta(db,'inactive_lines',[key for key, in db.execute('select k from entries where tab=?',(LINES,))
+                                      if tuple(key.split('|')[:2]) in source_versions and key not in lines])
             meta(db,'latest',latest.get('at'))
             meta(db,'last_source',last_source)
             meta(db,'worker_event',events.get('@worker',[])[-1:] )

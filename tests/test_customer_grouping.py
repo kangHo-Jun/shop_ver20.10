@@ -113,3 +113,41 @@ def test_135_exclusion_applies_to_confirmed_original_only():
     result = group_estimate(q, CUSTOMERS)
     assert len(result['excluded']) == 1 and not result['reviews'] and not result['orders']
     assert group_estimate(dict(q, source_sha256='changed'), CUSTOMERS)['reviews']
+
+
+def test_sheet_prefix_is_unique_in_store_and_typo_is_review_only():
+    from orders.customers import store_match
+    store = dict(code='1', name='유연인테리어디자인', short_names={'유연'}, team='매장')
+    customers = [store, dict(code='2', name='유연디자인', team='특판')]
+    for note in ['유연','유연인테','두현숙 / 유연인테','유연인테리어디자인']:
+        assert store_match(note, customers)['code'] == '1'
+    assert not store_match('유연디자인', customers)['code']
+    typo = store_match('유연인테리어디쟈인', customers)
+    assert not typo['code'] and typo['candidates'] == ['1']
+    customers.append(dict(store,code='3',name='유연인테리어'))
+    assert not store_match('유연인테', customers)['code']
+
+
+def test_common_customer_precedes_individual_names_and_respects_exclusions():
+    q = dict(header_note='휴네트웍스', lines=[dict(no='1',note='사랑종합목재'),
+             dict(no='2',note='키홈상'),dict(no='3',note='김원경 / 카이로스')])
+    result = group_estimate(q, CUSTOMERS)
+    assert [(o['customer_code'],len(o['lines'])) for o in result['orders']] == [('A',2)]
+    assert len(result['excluded']) == 1
+    unknown = group_estimate(dict(q, header_note='도란디자인'), CUSTOMERS)
+    assert not unknown['orders'] and len(unknown['reviews']) == 2
+    assert len(group_estimate(dict(q, header_note='오늘의집'), CUSTOMERS)['excluded']) == 3
+
+
+def test_compact_store_name_and_local_prefix_with_sheet(tmp_path):
+    import json
+    from orders.customers import operational_customers, store_match
+    (tmp_path/'customers_lookup.json').write_text(json.dumps([
+        ['A','두산종합보수인테리어','매장'],['B','두산종합건설','특판'],['C','쓱싹 플러스','매장']]))
+    (tmp_path/'customer_aliases.json').write_text(json.dumps([['두산종합보수인테리어','두산']]))
+    cs=operational_customers(tmp_path,tmp_path,[['거래처명/1차검색','2차검색'],['쓱싹 플러스','쓱싹']])
+    assert store_match('두산종합 키홈상1050좌',cs)['code']=='A'
+    assert store_match('쓱싹플러스 ★대리점제공',cs)['code']=='C'
+    assert store_match('쓱싹플러스', [dict(name='쓱싹 플러스',code='C',team='매장')])['code']=='C'
+    assert not store_match('쓱싹플러스확장',cs)['code']
+    assert not store_match('유리X 타공만150*1670',cs)['code']

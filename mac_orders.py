@@ -272,10 +272,13 @@ def run(check=False, *, sync_stores=False):
         if sync_stores and not check:
             from orders.store_sync import refresh
             try:
-                refresh(STATE, ERP)
+                if refresh(STATE, ERP):
+                    record(STATE,'@store','동기화 완료',{'at':datetime.now(SEOUL).isoformat()})
             except Exception as exc:
-                print('매장 거래처 동기화 지연', type(exc).__name__, flush=True)
-                record(STATE,'@store','동기화 지연',{'type':type(exc).__name__})
+                detail = str(exc) if isinstance(exc, RuntimeError) and re.fullmatch(
+                    r'(?:erp_screen[.]js|export_customers[.]js|list-\d+) [a-zA-Z-]+', str(exc)) else type(exc).__name__
+                print('매장 거래처 동기화 지연', detail, flush=True)
+                record(STATE,'@store','동기화 지연',{'type':detail})
             if not open_now():
                 observe('@worker','조회 종료')
                 return {'status':'운영시간 종료'}
@@ -285,13 +288,16 @@ def run(check=False, *, sync_stores=False):
             preserve(STATE,quotes)
         from orders.product_codes import prepare_products
         quotes = prepare_products(quotes, ERP)
-        customers = operational_customers(ERP, STATE)
+        alias_rows = read('업체별명!A:B') if sync_stores else None
+        customers = operational_customers(ERP, STATE, alias_rows)
         db = sqlite3.connect(STATE/'orders.sqlite')
         db.execute('create table if not exists attempts(id text primary key, version text, status text, slip text)')
         db.execute('create table if not exists item_attempts(code text primary key)')
         db.execute('create table if not exists daily_intents(id text primary key, day text, customer text)')
         db.execute('create table if not exists source_portions(file_key,version,customer,token,rows,primary key(file_key,version,token))')
         portions = load_portions(db)
+        from orders.review import decisions, partition
+        reviews = decisions(db)
         results = []
         known = None
         for q in quotes:
@@ -303,6 +309,9 @@ def run(check=False, *, sync_stores=False):
             history = db.execute("select distinct version from attempts where id like ?", ('%|'+num+'|%',)).fetchall()
             if any(version != q['source_sha256'] for (version,) in history):
                 results.append([num,'이미 처리한 견적의 변경본 확인 필요']); continue
+            q, canceled = partition(q, reviews)
+            if canceled and not q['lines']:
+                continue
             preview = preview_prices(group_estimate(q, customers, portions=portions))
             if preview['reviews']:
                 stem = q['file_key'].rsplit('_', 1)[-1] + '|' + num

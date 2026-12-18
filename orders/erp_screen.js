@@ -22,13 +22,14 @@ if (process.env.YR_MODE === "customers") {
     const link = [...document.querySelectorAll("a[id^=bookmark-]")].find(
       a => a.innerText.trim() === "거래처등록" && a.offsetWidth);
     if (!link) throw Error("거래처등록 바로가기 확인 필요");
-    document.querySelector("#group10outputExcel")?.setAttribute("data-previous", "1");
     link.click();
   });
-  await page.waitForSelector("#group10outputExcel:not([data-previous])");
   await page.waitForFunction(() => [...document.querySelectorAll("th")].some(
     th => th.offsetWidth && th.innerText.trim().startsWith("거래처코드") &&
-      th.closest("table").querySelectorAll("tbody tr").length >= 100));
+      th.closest("table").querySelectorAll("tbody tr").length > 0) &&
+    [...document.querySelectorAll(".wrapper-pagination")].some(nav=>nav.offsetWidth &&
+      nav.querySelector("li.active a")?.innerText.trim()==="1"));
+  console.log("YR_CUSTOMER_PAGE="+page.label);
 } else {
 await page.click("#link_depth1_MENUTREE_000004");
 await page.waitForSelector("#link_depth2_MENUTREE_000030");

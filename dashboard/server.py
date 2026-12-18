@@ -1,6 +1,8 @@
 import json
 import os
+import sqlite3
 import threading
+from .review import display, save
 import time
 from datetime import datetime,timedelta
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -11,6 +13,23 @@ from orders.mac_schedule import SEOUL,open_now,slots
 from .sync import connect,readmeta,sync,ORDERS,LINES,source
 
 PAGE=Path(__file__).with_name('index.html')
+
+
+def source_numbers(row, by_order):
+    """Original estimate NO, scoped to this view after partial cancellation."""
+    numbers = ([d['no'] for d in row['details']] if row.get('details')
+               else by_order.get(row['id'], []))
+    if not numbers or len(numbers) != row['count'] or len(set(numbers)) != len(numbers):
+        return ''
+    if not all(n.isascii() and n.isdecimal() and len(n) < 10 and str(int(n)) == n for n in numbers):
+        return ', '.join(numbers)
+    ranges = []
+    for number in sorted(map(int, numbers)):
+        if ranges and number == ranges[-1][1] + 1:
+            ranges[-1][1] = number
+        else:
+            ranges.append([number, number])
+    return ', '.join(str(a) if a == b else f'{a}~{b}' for a,b in ranges)
 
 
 def state():
@@ -24,20 +43,33 @@ def state():
         base='https://docs.google.com/spreadsheets/d/'+SHEET+'/edit'
         def link(tab,n=None):
             return base+'#gid='+str(g[tab])+('&range=A'+str(n) if n else '') if tab in g else None
+        inactive=set(m.pop('inactive_lines',[]))
+        numbers={}
         detail={}
+        held={}
+        superseded=set(m.pop('superseded',[]))
         for v,n in db.execute('select v,remote_row from entries where tab=? order by remote_row',(LINES,)):
             r=json.loads(v)
+            if r[0] in inactive or r[19].startswith('이전 기록'): continue
+            numbers.setdefault(r[3],[]).append(str(r[4]))
             if n:detail.setdefault(r[3],n)
-        superseded=set(m.pop('superseded',[]))
+            if r[19]=='보류' and r[3].endswith('|미식별') and not r[21]:
+                held.setdefault(r[3],[]).append(dict(no=str(r[4]),name=r[6],note=r[5],item=r[10]))
         receipts = m.pop('receipts', {})
         rows=[]
         for v,n in db.execute('select v,remote_row from entries where tab=?',(ORDERS,)):
             r=json.loads(v)
             if r[0] in superseded or ignored_original(r[1],r[2],r[0]):continue
             received = receipts.get(r[0].split('|', 1)[0], '')
-            rows.append(dict(id=r[0],received_at=received,day=r[1],num=r[2],customer=r[3],count=r[5],status=r[6],reason=r[7],slip=r[8],total=r[11],
+            details=held.get(r[0],[])
+            if r[6]!='보류' or len(details)!=r[5] or r[8] or r[7]=='지정 보류 견적':
+                details=[]
+            rows.append(dict(details=details,id=r[0],received_at=received,day=r[1],num=r[2],customer=r[3],count=r[5],status=r[6],reason=r[7],slip=r[8],total=r[11],
                              at=r[12],url=link(ORDERS,n) if n else None,items=link(LINES,detail[r[0]]) if r[0] in detail else None))
     finally:db.close()
+    rows=display(rows,STATE)
+    for row in rows:
+        row["sourceNos"]=source_numbers(row,numbers)
     latest,attempts,events=source()
     ev=events.get('@worker',[])
     run=ev[-1] if ev else []
@@ -48,6 +80,33 @@ def state():
 
 
 class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path!='/api/review':
+            return self.send_error(404)
+        host=self.headers.get('Host','')
+        if (host not in {f'{h}:{self.server.server_port}' for h in ('127.0.0.1','localhost')}
+                or self.headers.get('Origin')!='http://'+host
+                or self.headers.get_content_type()!='application/json'):
+            return self.send_error(403)
+        try:
+            length=int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 524288:
+                return self.send_error(413)
+            save(STATE,state,json.loads(self.rfile.read(length)))
+            status,msg=200,'저장했습니다.'
+        except BlockingIOError:
+            status,msg=409,'자동 등록 작업 중입니다. 잠시 후 다시 시도하세요.'
+        except ValueError as e:
+            status,msg=409,str(e)
+        except (sqlite3.Error,OSError):
+            status,msg=503,'저장하지 못했습니다. 다시 확인하세요.'
+        body=json.dumps(dict(message=msg),ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
         if self.path=='/':body=PAGE.read_bytes();mime='text/html'
         elif self.path=='/api/state':body=json.dumps(state(),ensure_ascii=False).encode();mime='application/json'

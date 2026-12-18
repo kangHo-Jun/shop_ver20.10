@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import re
 import sys
 from datetime import date,timedelta
 
@@ -17,7 +18,15 @@ def run(script, env):
     if result.returncode:
         # Browser diagnostics may contain session URLs. Only report the error class.
         first = next((line.split(':')[0][:60] for line in result.stderr.splitlines() if 'Error:' in line), 'ERP 조회 오류')
-        raise RuntimeError(first)
+        stages = re.findall(r'^YR_STAGE=(list-[0-9]+)$', result.stdout, re.M)
+        phase = stages[-1] if stages else script
+        if 'timed out' in result.stderr:
+            first = 'timeout'
+        elif 'user now controls' in result.stderr:
+            first = 'user-control'
+        else:
+            first = first if re.fullmatch(r'[a-zA-Z]+Error|Error',first) else 'browser'
+        raise RuntimeError(f'{phase} {first}')
     return (result.stdout + '\n' + result.stderr).splitlines()
 
 

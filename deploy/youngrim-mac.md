@@ -53,6 +53,6 @@
 
 ### 매장 거래처 정기 동기화
 
-중앙 Mac 주문 작업은 한국 영업일 오전 8시와 낮 12시부터 각 시간대의 첫 실행에서 이카운트 거래처등록 Excel을 받는다. 같은 시간대에 성공하면 다시 받지 않는다. 실패하면 worker.log와 workflow.sqlite에 지연을 기록하고 기존 목록을 사용하며 다음 운영 주기에 재시도한다. 수동 점검용 --check는 다운로드하지 않는다.
+중앙 Mac 주문 작업은 한국 영업일 오전 8시와 낮 12시부터 각 시간대의 첫 실행에서 이카운트 거래처등록 목록의 모든 페이지를 직접 읽는다. 화면을 연 탭을 유지하고 페이지 번호와 첫 코드가 바뀐 뒤 다음 페이지를 읽는다. 같은 시간대에 성공하면 다시 받지 않는다. 실패하면 worker.log와 workflow.sqlite에 지연을 기록하고 기존 목록을 사용하며 다음 운영 주기에 재시도한다. 수동 점검용 --check는 다운로드하지 않는다.
 
-회사명, 당일 출력일, 헤더, 사용구분, 코드 중복, 이전 목록 대비 전체·매장 수와 기존 코드 유지율 95% 이상을 검증한다. 매장 사용 중인 코드·상호·팀·등급만 store_customers.json으로 교체한다. 공용 customers_lookup.json의 비매장 정보와 기존 별명·확정 행은 유지한다. 배포 시 orders/store_sync.py, orders/export_customers.js, orders/erp_screen.js, orders/customers.py, mac_orders.py를 함께 반영한다.
+페이지 순서·전체 쪽수·행 수·사용구분·코드 중복을 확인한다. 전체 건수와 매장 건수는 직전 대비 95% 이상이어야 하며 기존 매장 코드와 상호가 함께 일치하는 비율도 95% 이상이어야 한다. 수동 Excel 가져오기는 회사명과 당일 출력일도 검사한다. 매장 사용 중인 코드·상호·팀·등급만 store_customers.json으로 교체한다. 공용 customers_lookup.json의 비매장 정보와 기존 별명·확정 행은 유지한다. 배포 시 orders/store_sync.py, orders/export_customers.js, orders/erp_screen.js, orders/report_check.py, orders/customers.py, mac_orders.py를 함께 반영한다.

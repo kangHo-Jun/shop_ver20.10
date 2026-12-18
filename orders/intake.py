@@ -43,6 +43,10 @@ def read_batches(rows):
             meta = json.loads(markers[0][3])
             if not isinstance(meta, dict) or meta.get('file_key') != key or meta.get('source_sha256') != version:
                 raise ValueError('완료행 식별 정보 불일치')
+            if 'header_note' in meta or 'header_sha256' in meta:
+                header = meta.get('header_note')
+                if not isinstance(header, str) or meta.get('header_sha256') != lines_sha256([header, version]):
+                    raise ValueError('상단 비고 내용 검증 실패')
             lines = []
             for row in batch[:-1]:
                 line = json.loads(row[3])

@@ -10,8 +10,25 @@ from bs4 import BeautifulSoup
 from local_file_processor import parse_html_table
 
 
+def header_note(document):
+    for element in document.find_all(['table', 'td', 'th', 'div', 'p']):
+        if element.name == 'table':
+            if 'table-item' in element.get('class', []):
+                break
+            continue
+        if element.name == 'div' and element.find(['table', 'div', 'p']):
+            continue
+        match = re.fullmatch(r'비\s*고\s*사\s*항\s*[:：]?\s*(.*)', element.get_text(' ', strip=True))
+        if match:
+            sibling = element.find_next_sibling(['td', 'th']) if element.name in ('td','th') else None
+            return match[1].strip() or (sibling.get_text(' ', strip=True) if sibling else '')
+    return ''
+
+
 def parse_estimate(html: str, file_key: str) -> dict:
-    text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+    document = BeautifulSoup(html, "html.parser")
+    text = document.get_text(" ", strip=True)
+    header = header_note(document)
     number = re.search(r"견\s*적\s*번\s*호\s*[:：]?\s*(\d{6}-\d+)", text)
     date = re.search(r"견\s*적\s*일\s*자\s*[:：]?\s*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})", text)
     rows = parse_html_table(html)
@@ -22,6 +39,7 @@ def parse_estimate(html: str, file_key: str) -> dict:
     ]
     return {
         "file_key": file_key,
+        **({"header_note": header} if header else {}),
         "estimate_number": number.group(1) if number else "",
         "estimate_date": date.group(1) if date else "",
         "lines": lines,
@@ -48,7 +66,10 @@ def preserve_estimate(html: str, file_key: str, directory: Path, converted_rows=
     path = directory / (key_hash + "-" + quote["source_sha256"] + ".json")
     encoded = json.dumps(quote, ensure_ascii=False, sort_keys=True, indent=2)
     if path.exists():
-        if json.loads(path.read_text(encoding="utf-8")) != quote:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if "header_note" not in saved and saved == {k:v for k,v in quote.items() if k != "header_note"}:
+            return path  # Preserve immutable pre-upgrade versions.
+        if saved != quote:
             raise ValueError("보존된 원본 내용이 일치하지 않습니다")
         return path
     fd, temp_path = tempfile.mkstemp(prefix=".estimate-", dir=str(directory))
@@ -81,6 +102,8 @@ def publish_estimate(worksheet, quote: dict) -> bool:
         for line in quote["lines"]
     ]
     metadata = {k: v for k, v in quote.items() if k != "lines"}
+    if quote.get("header_note"):
+        metadata["header_sha256"] = lines_sha256([quote["header_note"], version])
     metadata["row_count"] = len(quote["lines"])
     metadata["lines_sha256"] = lines_sha256(quote["lines"])
     payload.append([key, version, "완료", json.dumps(metadata, ensure_ascii=False, sort_keys=True)])
