@@ -97,3 +97,27 @@ def test_large_quote_written_in_single_call_and_incomplete_copy_rejected():
     sheet.rows.pop()
     with pytest.raises(ValueError):
         publish_estimate(sheet, quote)
+
+
+def test_header_note_is_separate_and_verified_in_intake():
+    from orders.intake import read_batches
+    html = document('가공').replace('<table class=', '<table><tr><td>비고사항 : </td><td>도란디자인</td></tr></table><table class=')
+    q = parse_estimate(html, 'source')
+    assert q['header_note'] == '도란디자인'
+    assert q['lines'][0]['note'].startswith('가공')
+    sheet = type('Sheet', (), {'get': lambda self, _: [], 'append_rows': lambda self, rows, **kw: setattr(self, 'rows', rows)})()
+    publish_estimate(sheet, q)
+    assert read_batches(sheet.rows)[0][0]['header_note'] == '도란디자인'
+    sheet.rows[-1][3] = sheet.rows[-1][3].replace('도란디자인', '다른상호')
+    assert read_batches(sheet.rows)[1]
+    assert 'header_note' not in parse_estimate(html.replace('도란디자인',''), 'source')
+
+
+def test_header_in_same_cell_and_legacy_archive_is_immutable(tmp_path):
+    html = document('업체별 품목 비고').replace('<table class=', '<table><tr><td>비고사항： 도란디자인</td></tr></table><table class=')
+    path = preserve_estimate(html, 'same', tmp_path)
+    old = json.loads(path.read_text(encoding='utf-8'))
+    assert old.pop('header_note') == '도란디자인'
+    path.write_text(json.dumps(old), encoding='utf-8')
+    assert preserve_estimate(html, 'same', tmp_path) == path
+    assert json.loads(path.read_text(encoding='utf-8')) == old
