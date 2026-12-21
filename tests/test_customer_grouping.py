@@ -151,3 +151,21 @@ def test_compact_store_name_and_local_prefix_with_sheet(tmp_path):
     assert store_match('쓱싹플러스', [dict(name='쓱싹 플러스',code='C',team='매장')])['code']=='C'
     assert not store_match('쓱싹플러스확장',cs)['code']
     assert not store_match('유리X 타공만150*1670',cs)['code']
+
+
+def test_quote_only_header_uses_store_notes_and_preserves_ambiguity():
+    customers = CUSTOMERS + [dict(code='C', name='특판업체', team='특판', active=True),
+                             dict(code='D', name='유연인테리어디자인', short_names=['유연'], active=True)]
+    notes = ['', '특판업체', '휴네트웍스', '사랑목재', '유연인테', '휴네트웍스 사랑종합목재']
+    lines = [dict(no=str(i), note=note) for i, note in enumerate(notes)]
+    for header in ('김은선/견적건', '강덕훈 / 견적건 / 변경', '두현숙 / 견적 건'):
+        group = group_estimate(dict(header_note=header, lines=lines), customers, {'사랑목재':'B'})
+        assert [o['customer_code'] for o in group['orders']] == ['A','B','D']
+        assert [l['no'] for l in group['excluded']] == ['0','1']
+        assert [l['no'] for l in group['reviews']] == ['5']
+        empty = group_estimate(dict(header_note=header, lines=lines[:2]), customers)
+        assert empty['status'] == '등록대상없음'
+        assert not empty['reviews'] and not empty['orders']
+        assert {l['reason'] for l in empty['excluded']} == {'견적 전용 건 · 매장 거래처 없음'}
+    for header in ('김은선 / 성준', '다른담당 / 견적건', ''):
+        assert group_estimate(dict(header_note=header, lines=lines[:1]), customers)['reviews']
