@@ -59,6 +59,12 @@ def group_estimate(quote, customers, aliases=None, portions=None):
             else:
                 add_line(customer, line)
             continue
+        if (quote.get('file_key'), quote.get('source_sha256')) in {
+            ('2026-12-18_261218-215_산업', '81237b5dacb8e3767141219b6b164d54207921c501373fd4526dee8ddee10dcb'),
+            ('2026-12-18_261218-216_산업', 'f1372b69109af1a8f4bb1d81ca2a06ee7a11a9026db6418a9a6baa87a060a682'),
+        }:
+            excluded.append(dict(line, manager='김원경', reason='상단 비고 김원경 · 오늘의집 담당 건으로 제외'))
+            continue
         if (quote.get('file_key') == '2026-12-16_261216-135_임업'
                 and quote.get('source_sha256') == 'dc8ab2cf5743c70e930bdd21116abbfced2a02957d0e8699bdb3fc5b45fc5c07'):
             excluded.append(dict(line, manager=None, reason='업체명 미기재 · 사용자 지정 제외'))
