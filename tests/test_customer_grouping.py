@@ -136,7 +136,9 @@ def test_common_customer_precedes_individual_names_and_respects_exclusions():
     assert [(o['customer_code'],len(o['lines'])) for o in result['orders']] == [('A',2)]
     assert len(result['excluded']) == 1
     unknown = group_estimate(dict(q, header_note='도란디자인'), CUSTOMERS)
-    assert not unknown['orders'] and len(unknown['reviews']) == 2
+    assert [o['customer_code'] for o in unknown['orders']] == ['B']
+    assert [r['no'] for r in unknown['reviews']] == ['2']
+    assert [r['no'] for r in unknown['excluded']] == ['3']
     assert len(group_estimate(dict(q, header_note='오늘의집'), CUSTOMERS)['excluded']) == 3
 
 
@@ -183,3 +185,14 @@ def test_manager_anywhere_and_molding_batch():
     assert [r['no'] for r in result['reviews']] == ['5']
     for name in ('변소영','김원경','이종흠'):
         assert len(group_estimate(dict(q, header_note='휴네트웍스 / '+name), CUSTOMERS)['excluded']) == 5
+
+
+def test_unresolved_header_retries_each_line_across_estimates():
+    customers = CUSTOMERS + [dict(code='X', name='특판거래처', team='특판', active=True)]
+    lines = [dict(no='1', note='휴네'), dict(no='2', note='사랑종합목재'),
+             dict(no='3', note='22저녁 변소영 휴네트웍스'), dict(no='4', note='')]
+    for header in ('일괄몰딩발주', '특판거래처', '휴네트웍스 사랑종합목재'):
+        result = group_estimate(dict(header_note=header, lines=lines), customers, {'휴네':'A'})
+        assert [o['customer_code'] for o in result['orders']] == ['A', 'B']
+        assert [r['no'] for r in result['reviews']] == ['4']
+        assert [r['no'] for r in result['excluded']] == ['3']

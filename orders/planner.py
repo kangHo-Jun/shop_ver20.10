@@ -29,6 +29,18 @@ def group_estimate(quote, customers, aliases=None, portions=None):
             orders[code] = dict(customer_code=code, customer=customer, registration=order_defaults(), lines=[])
         orders[code]['lines'].append(dict(line))
 
+    def match_customer(note, confirmed=None):
+        result = store_match(note, confirmed or customers, aliases)
+        # 업체별명 A18:B18. Both ERP names normalize to 오디.
+        if (not confirmed and result.get('reason') == '거래처 복수 후보'
+                and set(result['candidates']) == {'5638102304', '7121102539'}
+                and '오디' in normalize(note).split()):
+            preferred = [c for c in customers if c['code'] == '5638102304'
+                         and c['name'] == '(주)오디' and c.get('team') == '매장']
+            if len(preferred) == 1:
+                result = resolve(note, preferred)
+        return result
+
     header = (quote.get('header_note') or '').strip()
     header_exclusion = store_exclusion(header)
     if excluded_manager(header) or kairos_customer(header) or '오늘의집' in header.replace(' ', ''):
@@ -36,11 +48,7 @@ def group_estimate(quote, customers, aliases=None, portions=None):
     # These headers describe the request, so the customer comes from each line.
     compact = ''.join(header.split())
     quote_only = any(name + '/견적건' in compact for name in ('김은선', '강덕훈', '두현숙'))
-    # This header describes the batch, not a common customer.
-    if quote_only or (quote.get('file_key') == '2026-12-21_261221-139_임업'
-                      and header == '21몰딩발주건'):
-        header = ''
-    common = store_match(header, customers, aliases) if header and not header_exclusion else None
+    common = match_customer(header) if header and not (quote_only or header_exclusion) else None
     partial = (quote.get('file_key') == '2026-12-16_261216-035_산업'
                and quote.get('source_sha256') == _PARTIAL_VERSION)
     # A prior submission owns its source rows even if aliases change later.
@@ -100,23 +108,20 @@ def group_estimate(quote, customers, aliases=None, portions=None):
             continue
         identity = (quote.get('file_key'), quote.get('source_sha256'), str(line.get('no')), line.get('note'))
         confirmed = [c for c in customers if identity in c.get('confirmed_lines', ())]
-        result = common or store_match(line.get('note', ''), confirmed or customers, aliases)
+        result = common
+        if not common or not common['code']:
+            result = match_customer(line.get('note', ''), confirmed)
+            if common and result['reason'] == '거래처 미식별':
+                result = common
         if quote_only and result['reason'] in ('거래처 미식별', '비매장 거래처 확인 필요'):
             excluded.append(dict(line, manager=None, reason='견적 전용 건 · 매장 거래처 없음'))
             continue
+        from_header = result is common
         if result['reason'] == '유사 상호 확인 필요':
             suggestions = sorted({c['name'] for c in customers if c['code'] in result['candidates']})
             result = dict(result, reason='유사 상호 확인 필요 · ' + ', '.join(suggestions[:3]))
-        if common and not result['code']:
+        if from_header and not result['code']:
             result = dict(result, reason='상단 비고 ' + result['reason'] + ' · ' + header)
-        # 업체별명 A18:B18. Both ERP names normalize to 오디.
-        if (not confirmed and result.get('reason') == '거래처 복수 후보'
-                and set(result['candidates']) == {'5638102304', '7121102539'}
-                and '오디' in normalize(header or line.get('note')).split()):
-            preferred = [c for c in customers if c['code'] == '5638102304'
-                         and c['name'] == '(주)오디' and c.get('team') == '매장']
-            if len(preferred) == 1:
-                result = resolve(header or line.get('note', ''), preferred)
         if result['code'] is None:
             reviews.append(dict(no=line.get('no'), note=line.get('note', ''), reason=result['reason'], candidates=result['candidates']))
             continue
