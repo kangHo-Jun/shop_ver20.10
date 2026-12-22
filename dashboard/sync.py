@@ -6,6 +6,7 @@ from pathlib import Path
 
 from mac_orders import ERP, SHEET, STATE
 from orders.mac_schedule import SEOUL
+from orders.learning import TAB, HEADER, history, learn
 from orders.customers import operational_customers
 from orders.source_rows import load_portions
 from orders.intake import operational_batches, ignored_original
@@ -130,12 +131,23 @@ def sync():
             meta(db,'sync_state','기록 중')
         props=call('GET','',params={'fields':'sheets.properties(sheetId,title,gridProperties)'} )['sheets']
         props={x['properties']['title']:x['properties'] for x in props}
-        add=[{'addSheet':{'properties':{'title':tab,'gridProperties':{'frozenRowCount':1}}}} for tab in (ORDERS,LINES) if tab not in props]
+        add=[{'addSheet':{'properties':{'title':tab,'gridProperties':{'frozenRowCount':1}}}} for tab in (ORDERS,LINES,TAB) if tab not in props]
         if add:
             for rep in call('POST',':batchUpdate',json={'requests':add})['replies']:
                 p=rep['addSheet']['properties'];props[p['title']]=p
         current=call('GET','/values:batchGet',params=[('ranges',f"'{t}'!A:V") for t in (ORDERS,LINES)]+[('valueRenderOption','UNFORMATTED_VALUE')])['valueRanges']
         updates=[];formatting=[];positions=[]
+        # This tab mirrors the same confirmed history used by the worker.
+        # The manually curated 업체별명 tab is never overwritten.
+        _, learned = learn(customers, *history(db))
+        previous = call('GET', f'/values/{TAB}!A:H', params={'valueRenderOption':'UNFORMATTED_VALUE'}).get('values', [])
+        if previous and previous[0] != HEADER:
+            raise ValueError(f'{TAB} 열 구성 확인 필요')
+        if learned != previous:
+            updates.append({'range':f"'{TAB}'!A1",'values':learned + [[''] * len(HEADER)] * max(0,len(previous)-len(learned))})
+        if len(learned) > props[TAB]['gridProperties']['rowCount']:
+            formatting.append({'appendDimension':{'sheetId':props[TAB]['sheetId'],'dimension':'ROWS',
+                'length':len(learned)-props[TAB]['gridProperties']['rowCount']}})
         for tab,cols,remote in zip((ORDERS,LINES),(OH,LH),current):
             vals=remote.get('values',[])
             if vals and vals[0]!=cols:raise ValueError(f'{tab} 열 구성 확인 필요')

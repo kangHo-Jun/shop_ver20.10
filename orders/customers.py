@@ -60,6 +60,8 @@ def operational_customers(erp, state, alias_rows=None):
         approved = json.loads(decisions.read_text())
         for customer in customers:
             customer['confirmed_lines'] = {tuple(row[:4]) for row in approved if row[4] == customer['code']}
+    from .learning import apply_history
+    apply_history(customers, state)
     return customers
 
 
@@ -68,8 +70,12 @@ def resolve(note, customers, aliases=None):
     matches = {}
     for short in (False, True):
         for customer in customers:
-            names = customer.get('short_names', ()) if short else [customer.get('name', '')]
-            names = list(names) + [name for name, code in (aliases or {}).items() if short and str(code) == str(customer['code'])]
+            names = [customer.get('name', '')]
+            if short:
+                names = list(customer.get('short_names', ()))
+                names.extend(customer.get('learned_names', ()))
+                names.extend(name for name, code in (aliases or {}).items()
+                             if str(code) == str(customer['code']))
             for name in names:
                 term = normalize(name)
                 if len(term) < 2:
