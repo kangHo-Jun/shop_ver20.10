@@ -36,7 +36,9 @@ def group_estimate(quote, customers, aliases=None, portions=None):
     # These headers describe the request, so the customer comes from each line.
     compact = ''.join(header.split())
     quote_only = any(name + '/견적건' in compact for name in ('김은선', '강덕훈', '두현숙'))
-    if quote_only:
+    # This header describes the batch, not a common customer.
+    if quote_only or (quote.get('file_key') == '2026-12-21_261221-139_임업'
+                      and header == '21몰딩발주건'):
         header = ''
     common = store_match(header, customers, aliases) if header and not header_exclusion else None
     partial = (quote.get('file_key') == '2026-12-16_261216-035_산업'

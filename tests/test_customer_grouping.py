@@ -56,11 +56,12 @@ def test_exclusion_precedes_matching_and_pricing():
         dict(no='2', note='변소영 금빛스마트'),
         dict(no='3', note='이종흠/점선면스튜디오'),
         dict(no='4', note='휴네트웍스 김원경', unit_price='100'),
+        dict(no='5', note='휴네트웍스', unit_price='100'),
     ]
     preview = preview_prices(group_estimate({'lines': lines}, CUSTOMERS))
-    assert [r['no'] for r in preview['excluded']] == ['1', '2', '3']
+    assert [r['no'] for r in preview['excluded']] == ['1', '2', '3', '4']
     assert preview['reviews'] == []
-    assert [r['no'] for r in preview['orders'][0]['lines']] == ['4']
+    assert [r['no'] for r in preview['orders'][0]['lines']] == ['5']
     defaults = preview['orders'][0]['registration']
     assert defaults['api_fields'] == dict(EMP_CD='002', WH_CD='100', ADD_TXT_04_T='매장')
     assert defaults['expected']['진행상태'] == 'Ai'
@@ -169,3 +170,16 @@ def test_quote_only_header_uses_store_notes_and_preserves_ambiguity():
         assert {l['reason'] for l in empty['excluded']} == {'견적 전용 건 · 매장 거래처 없음'}
     for header in ('김은선 / 성준', '다른담당 / 견적건', ''):
         assert group_estimate(dict(header_note=header, lines=lines[:1]), customers)['reviews']
+
+
+def test_manager_anywhere_and_molding_batch():
+    lines = [dict(no='1', note='22저녁 변소영 / 워크사이트'),
+             dict(no='2', note='김원경'), dict(no='3', note='담당:이종흠님'),
+             dict(no='4', note='휴네트웍스'), dict(no='5', note='미상')]
+    q = dict(file_key='2026-12-21_261221-139_임업', header_note='21몰딩발주건', lines=lines)
+    result = group_estimate(q, CUSTOMERS)
+    assert [e['manager'] for e in result['excluded']] == ['변소영','김원경','이종흠']
+    assert result['orders'][0]['customer_code'] == 'A'
+    assert [r['no'] for r in result['reviews']] == ['5']
+    for name in ('변소영','김원경','이종흠'):
+        assert len(group_estimate(dict(q, header_note='휴네트웍스 / '+name), CUSTOMERS)['excluded']) == 5

@@ -4,7 +4,8 @@ import unicodedata
 
 
 # Names supplied in the instructions and spellings seen on source documents.
-_MANAGER = re.compile(r'^\s*(이종흠|김원경|변소영|이종험|김문경|변도연)(?:\s*/\s*|\s+)(?=[가-힣A-Za-z0-9㈜(])')
+_ANYWHERE_MANAGER = re.compile(r'변소영|김원경|이종흠')
+_MANAGER = re.compile(r'^\s*(이종험|김문경|변도연)(?:\s*/\s*|\s+)(?=[가-힣A-Za-z0-9㈜(])')
 
 
 _KAIROS = re.compile(r'(?<!\w)카이로스[0-9]*(?!\w)')
@@ -15,7 +16,11 @@ def kairos_customer(note):
 
 
 def excluded_manager(note):
-    match = _MANAGER.match(unicodedata.normalize('NFKC', note or ''))
+    text = unicodedata.normalize('NFKC', note or '')
+    manager = _ANYWHERE_MANAGER.search(text)
+    if manager:
+        return manager.group()
+    match = _MANAGER.match(text)
     return match.group(1) if match else None
 
 
