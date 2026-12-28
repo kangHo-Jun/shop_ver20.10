@@ -6,6 +6,7 @@ from pathlib import Path
 
 from mac_orders import ERP, SHEET, STATE
 from orders.mac_schedule import SEOUL
+from orders import exclusions as ex
 from orders.learning import TAB, HEADER, history, learn
 from orders.customers import operational_customers
 from orders.source_rows import load_portions
@@ -93,6 +94,7 @@ def sync():
                         if not ignored_original(q.get("estimate_date"),q.get("estimate_number"),k):
                             current.setdefault((k,v),q)
                     quotes=list(current.values())
+        ex.backfill(STATE,quotes)
         from orders.product_codes import prepare_products
         quotes = prepare_products(quotes, ERP)
         alias_rows = call('GET', '/values/업체별명!A:B').get('values', [])
@@ -111,6 +113,7 @@ def sync():
         stamp=now()
         with db:
             meta(db, 'receipts', receipts)
+            meta(db,'source_headers',{q['file_key']+'|'+q['source_sha256']:q.get('header_note','') for q in quotes})
             for tab,data in [(ORDERS,orders),(LINES,lines)]:
                 for key,row in data.items():
                     old=db.execute('select v from entries where tab=? and k=?',(tab,key)).fetchone()
@@ -131,7 +134,7 @@ def sync():
             meta(db,'sync_state','기록 중')
         props=call('GET','',params={'fields':'sheets.properties(sheetId,title,gridProperties)'} )['sheets']
         props={x['properties']['title']:x['properties'] for x in props}
-        add=[{'addSheet':{'properties':{'title':tab,'gridProperties':{'frozenRowCount':1}}}} for tab in (ORDERS,LINES,TAB) if tab not in props]
+        add=[{'addSheet':{'properties':{'title':tab,'gridProperties':{'frozenRowCount':1}}}} for tab in (ORDERS,LINES,TAB,ex.TAB) if tab not in props]
         if add:
             for rep in call('POST',':batchUpdate',json={'requests':add})['replies']:
                 p=rep['addSheet']['properties'];props[p['title']]=p
@@ -148,6 +151,27 @@ def sync():
         if len(learned) > props[TAB]['gridProperties']['rowCount']:
             formatting.append({'appendDimension':{'sheetId':props[TAB]['sheetId'],'dimension':'ROWS',
                 'length':len(learned)-props[TAB]['gridProperties']['rowCount']}})
+        evidence,choices=ex.project(STATE,customers)
+        gid=props[ex.TAB]['sheetId']
+        grid=props[ex.TAB]['gridProperties']
+        before=call('GET',f"/values/{ex.TAB}!A1:L{grid['rowCount']}",
+                    params={'valueRenderOption':'UNFORMATTED_VALUE'}).get('values',[])
+        if before and before[0]!=ex.HEADER:
+            raise ValueError('매장제외학습 열 구성 확인 필요')
+        if not before:
+            formatting.extend([
+                {'updateSheetProperties':{'properties':{'sheetId':gid,'gridProperties':{'frozenColumnCount':2}},
+                    'fields':'gridProperties.frozenColumnCount'}},
+                {'repeatCell':{'range':{'sheetId':gid,'startRowIndex':0,'endRowIndex':1,'endColumnIndex':len(ex.HEADER)},
+                    'cell':{'userEnteredFormat':{'backgroundColor':{'red':.08,'green':.23,'blue':.25},
+                    'textFormat':{'bold':True,'foregroundColor':{'red':1,'green':1,'blue':1}}}},'fields':'userEnteredFormat'}}])
+            for start,end,width in [(0,1,174),(1,2,120),(2,4,85),(4,7,168),(7,9,95),(9,11,235),(11,12,140)]:
+                formatting.append({'updateDimensionProperties':{'range':{'sheetId':gid,'dimension':'COLUMNS',
+                    'startIndex':start,'endIndex':end},'properties':{'pixelSize':width},'fields':'pixelSize'}})
+        if len(evidence)>grid['rowCount']:
+            formatting.append({'appendDimension':{'sheetId':gid,'dimension':'ROWS','length':len(evidence)-grid['rowCount']}})
+        if evidence!=before:
+            updates.append({'range':f"'{ex.TAB}'!A1",'values':evidence})
         for tab,cols,remote in zip((ORDERS,LINES),(OH,LH),current):
             vals=remote.get('values',[])
             if vals and vals[0]!=cols:raise ValueError(f'{tab} 열 구성 확인 필요')
@@ -177,7 +201,8 @@ def sync():
             call('POST','/values:batchUpdate',json={'valueInputOption':'RAW','data':updates[i:i+250]})
         with db:
             db.executemany('update entries set remote_row=? where tab=? and k=?',positions)
-            meta(db,'gids',{t:props[t]['sheetId'] for t in (ORDERS,LINES)})
+            meta(db,'gids',{t:props[t]['sheetId'] for t in (ORDERS,LINES,ex.TAB)})
+            meta(db,'exclusion_choices',choices)
             meta(db,'synced',now());meta(db,'sync_state','기록 완료')
     except Exception as e:
         with db:meta(db,'sync_state','시트 기록 대기');meta(db,'sync_error',type(e).__name__+' '+str(e)[:180] if isinstance(e,ValueError) else type(e).__name__)

@@ -30,7 +30,7 @@ def group_estimate(quote, customers, aliases=None, portions=None):
         orders[code]['lines'].append(dict(line))
 
     def match_customer(note, confirmed=None):
-        result = store_match(note, confirmed or customers, aliases)
+        result = store_match(note, confirmed or customers, aliases, source=quote.get('file_key'))
         # 업체별명 A18:B18. Both ERP names normalize to 오디.
         if (not confirmed and result.get('reason') == '거래처 복수 후보'
                 and set(result['candidates']) == {'5638102304', '7121102539'}
@@ -48,6 +48,10 @@ def group_estimate(quote, customers, aliases=None, portions=None):
     # These headers describe the request, so the customer comes from each line.
     compact = ''.join(header.split())
     quote_only = any(name + '/견적건' in compact for name in ('김은선', '강덕훈', '두현숙'))
+    from . import exclusions as ex
+    terms = quote.get('exclusion_terms',())
+    blocked = ex.conflicting_terms(terms,customers)
+    terms = [t for t in terms if t not in blocked]
     common = match_customer(header) if header and not (quote_only or header_exclusion) else None
     partial = (quote.get('file_key') == '2026-12-16_261216-035_산업'
                and quote.get('source_sha256') == _PARTIAL_VERSION)
@@ -106,6 +110,15 @@ def group_estimate(quote, customers, aliases=None, portions=None):
         if reason:
             excluded.append(dict(line, manager=None, reason=reason))
             continue
+        assigned = quote.get('manual_codes',{}).get(number)
+        if assigned:
+            from .manual_aliases import eligible
+            matches = [c for c in customers if c['code']==assigned and eligible(c)]
+            if len(matches)==1:
+                add_line(matches[0],line)
+            else:
+                reviews.append(dict(no=line['no'],note=line.get('note',''),reason='수동 지정 매장 거래처 확인 필요',candidates=[]))
+            continue
         identity = (quote.get('file_key'), quote.get('source_sha256'), str(line.get('no')), line.get('note'))
         confirmed = [c for c in customers if identity in c.get('confirmed_lines', ())]
         result = common
@@ -113,6 +126,11 @@ def group_estimate(quote, customers, aliases=None, portions=None):
             result = match_customer(line.get('note', ''), confirmed)
             if common and result['reason'] == '거래처 미식별':
                 result = common
+        if terms and result['reason'] in ('거래처 미식별','비매장 거래처 확인 필요'):
+            term = next((t for t in terms if ex.matches(t,header) or ex.matches(t,line.get('note'))),None)
+            if term:
+                excluded.append(dict(line,manager=None,reason='매장제외학습 · '+term))
+                continue
         if quote_only and result['reason'] in ('거래처 미식별', '비매장 거래처 확인 필요'):
             excluded.append(dict(line, manager=None, reason='견적 전용 건 · 매장 거래처 없음'))
             continue

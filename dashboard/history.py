@@ -59,7 +59,7 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None,revie
             items=[dict(l,reason=reasons[l['no']]) for l in q['lines'] if l['no'] in reasons]
             if items: parts.append((label,'','',items, ' / '.join(dict.fromkeys(reasons.values())) if label=='제외' else '거래처 확인 필요'))
         if canceled:
-            parts.append(('취소','','',canceled,REASON))
+            parts.append(('취소','','',canceled,' / '.join(dict.fromkeys(l['cancel_reason'] for l in canceled))))
         held = defaultdict(list)
         for item in group['held_items']:
             held[item['customer']['code']].append(item)
@@ -78,7 +78,10 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None,revie
             elif state == '확인필요' and group['reviews'] and not reason and len(result) == 1:
                 state = '등록 대기'
             if code=='제외':state='제외'
-            elif result and state=='확인필요' and len(result)>1:reason=result[1]
+            elif result and state in ('확인필요','자동 재시도') and len(result)>1:
+                reason=result[1]
+                if state=='확인필요' and ('ERP 주문현황 조회 실패' in reason or '이전 로그인 실패 기록' in reason):
+                    state,reason='자동 재시도','ERP 연결 및 전표 재조회'
             if state=='등록대상없음':state='제외'
             if code.startswith('품목보류-'):state='보류';reason=' / '.join(dict.fromkeys(l['reason'] for l in items))
             slip=''
@@ -91,12 +94,17 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None,revie
             if attempt and attempt[0]==q['source_sha256']:
                 state,slip=attempt[1:]
                 state={'Ai확인대기':'Ai 확인 대기','저장확인필요':'저장 확인 필요','완료':'등록 완료'}.get(state,state)
+                if attempt[1] in ('Ai확인대기','저장확인필요') and result and result[0]=='자동 재시도':
+                    state='자동 재시도'
             elif num in SAVED:
                 state='등록 확인';slip=SAVED[num]
             elif history and history[-1][0]>latest.get('at','') and not attempt:
                 state=history[-1][1]
             if attempt and attempt[0]==q['source_sha256'] and state=='등록 완료':
                 reason=''
+            elif attempt and attempt[0]==q['source_sha256'] and state in ('기존 전표 확인','확인필요'):
+                reason=next((data['reason'] for _,stage,data in reversed(history)
+                             if stage==state and data.get('version')==attempt[0] and data.get('reason')), '')
             elif '기존 주문 후보' in reason:state='기존 주문 후보'
             existing_slip = (num=='261216-035' and q['source_sha256']=='892e2d8325922741fd50d0a377c5a2c7e443c2232750e380ff59945fe9734cb8'
                              and code.removeprefix('품목보류-')=='3780702439')
@@ -116,7 +124,7 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None,revie
             if manual:
                 name = customer_label([label(item) for item in items])
                 if code == '취소':
-                    state,reason,slip='취소',REASON,''
+                    state,slip='취소',''
             totals=[]
             for i,l in enumerate(items):
                 b=payload[i] if i<len(payload) else {}
@@ -133,7 +141,9 @@ def records(quotes,rejected,customers,latest,attempts,events,portions=None,revie
                 if code.startswith('품목보류-') and num == '261216-035':
                     line_id=q['file_key']+'|'+q['source_sha256']+'|'+l['customer']['code']+'|'+str(l['no'])
                 line_reason = reason if user_excluded or closed_unmatched or existing_slip or state=='등록 완료' else l.get('reason',reason)
-                if l.get('product_reason') and not b.get('PROD_CD'):
+                if state=='취소':
+                    line_reason=l.get('cancel_reason',reason)
+                elif l.get('product_reason') and not b.get('PROD_CD'):
                     line_reason = ' / '.join(filter(None, (line_reason, l['product_reason'])))
                 lines[line_id]=[line_id,day,num,identity,l['no'],l.get('note',''),label(l) if manual else name,code.split('~')[0].removeprefix('품목보류-') if name and not manual else '',
                     l.get('generated_code',''),b.get('PROD_CD') or l.get('confirmed_code') or l.get('final_code',''),l.get('generated_name') or l.get('item',''),

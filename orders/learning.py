@@ -51,6 +51,9 @@ def learn(customers, orders, lines):
         slips[code].add(slip)
         day, _, number = slip.partition('-')
         latest[code] = max(latest.get(code, ()), (day, number.zfill(8), order[2], slip))
+        # A manual decision has its own alias scope, including once-only decisions.
+        if (*row[3].split('|')[:2],str(row[4])) in stores[code].get('assigned_lines',()):
+            continue
         note = (row[5] or '').strip()
         if not note or excluded_manager(note) or kairos_customer(note) or store_exclusion(note):
             continue
@@ -69,14 +72,18 @@ def learn(customers, orders, lines):
         full = normalize(c['name'])
         if ('기타매출처' not in full and term != full and full.replace(' ', '').startswith(term)
                 and term not in c.get('ambiguous_aliases', ())):
-            learned[code].add(term)
+            if not any(other['code'] != code and term in other.get('manual_names',()) for other in customers):
+                learned[code].add(term)
     table = [HEADER]
-    for code in sorted(slips, key=lambda k: stores[k]['name']):
+    manual = {k for k,c in stores.items() if c.get('manual_names')}
+    for code in sorted(set(slips) | manual, key=lambda k: stores[k]['name']):
         c = stores[code]
         name = c['name'].split('---')[0]
-        aliases = ', '.join(sorted(learned.get(code, ())))
+        aliases = ', '.join(sorted(set(learned.get(code, ())) | c.get('manual_names',set())))
         mode = '기존 담당자 규칙' if '기타매출처' in name else ('상호 및 별칭' if aliases else '기존 매칭 기준')
-        table.append([code, name, aliases, c.get('grade', ''), len(slips[code]), *latest[code][2:], mode])
+        if code in manual:
+            mode = '수동 지정 · ' + ', '.join(sorted(c['manual_names']))
+        table.append([code, name, aliases, c.get('grade', ''), len(slips[code]), *latest.get(code, ('','','',''))[2:], mode])
     return learned, table
 
 

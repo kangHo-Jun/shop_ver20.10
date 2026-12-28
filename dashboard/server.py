@@ -3,6 +3,7 @@ import os
 import sqlite3
 import threading
 from .review import display, save
+from orders import exclusions as ex
 import time
 from datetime import datetime,timedelta
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -56,6 +57,7 @@ def state():
             if r[19]=='보류' and r[3].endswith('|미식별') and not r[21]:
                 held.setdefault(r[3],[]).append(dict(no=str(r[4]),name=r[6],note=r[5],item=r[10]))
         receipts = m.pop('receipts', {})
+        headers=m.pop('source_headers',{})
         rows=[]
         for v,n in db.execute('select v,remote_row from entries where tab=?',(ORDERS,)):
             r=json.loads(v)
@@ -64,6 +66,8 @@ def state():
             details=held.get(r[0],[])
             if r[6]!='보류' or len(details)!=r[5] or r[8] or r[7]=='지정 보류 견적':
                 details=[]
+            for item in details:
+                item['header']=headers.get(r[0].rsplit('|',1)[0],'')
             rows.append(dict(details=details,id=r[0],received_at=received,day=r[1],num=r[2],customer=r[3],count=r[5],status=r[6],reason=r[7],slip=r[8],total=r[11],
                              at=r[12],url=link(ORDERS,n) if n else None,items=link(LINES,detail[r[0]]) if r[0] in detail else None))
     finally:db.close()
@@ -71,11 +75,23 @@ def state():
     for row in rows:
         row["sourceNos"]=source_numbers(row,numbers)
     latest,attempts,events=source()
+    evidence,active_rules=ex.snapshot(STATE)
+    options={x['term']:x for x in m.pop('exclusion_choices',[])}
+    for term in active_rules:
+        options.setdefault(term,dict(term=term,count=1,files=1,status='자동 제외'))
+    for term,x in options.items():
+        x['active']=term in active_rules
+        x['stamp']=active_rules.get(term,('',))[0]
+        if '충돌' not in x['status']:
+            x['status']='자동 제외' if x['active'] else '검토 후보'
+        x['examples']=list(dict.fromkeys(f.split('_')[1] if '_' in f else f
+                           for f,v,n,mode,t,*_ in evidence if ex.supports(term,t)))[:3]
     ev=events.get('@worker',[])
     run=ev[-1] if ev else []
     return dict(rows=sorted(rows,key=lambda x:(x['received_at'],x['num'],x['at']),reverse=True),meta=m,today=t.date().isoformat(),open=open_now(t),
                 next=next_tick.isoformat(),now=t.isoformat(),latest=latest.get('at'),worker=run[:2],
                 active=sorted([(v[-1][0],k,v[-1][1]) for k,v in events.items() if k!='@worker' and not ignored_original(key=k) and run and run[1]=='조회 시작' and v[-1][0]>=run[0]],reverse=True)[:1],
+                exclusionsUrl=link(ex.TAB),exclusionRows=len(evidence),rules=list(options.values()),
                 ordersUrl=link(ORDERS),linesUrl=link(LINES))
 
 

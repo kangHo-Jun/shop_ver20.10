@@ -61,6 +61,8 @@ def operational_customers(erp, state, alias_rows=None):
         for customer in customers:
             customer['confirmed_lines'] = {tuple(row[:4]) for row in approved if row[4] == customer['code']}
     from .learning import apply_history
+    from .manual_aliases import apply
+    apply(customers, state)
     apply_history(customers, state)
     return customers
 
@@ -99,7 +101,7 @@ def resolve(note, customers, aliases=None):
     return dict(code=candidates[0], reason='', customer=customer, candidates=candidates)
 
 
-def store_match(note, customers, aliases=None):
+def store_match(note, customers, aliases=None, *, source=None):
     """Exact names, sheet aliases, then a unique abbreviated prefix."""
     stores = [c for c in customers if (c.get('team', '매장') or '').strip() == '매장']
     result = resolve(note, stores, aliases)
@@ -108,6 +110,13 @@ def store_match(note, customers, aliases=None):
     # A full non-store name must not be reinterpreted as a store prefix.
     if resolve(note, [c for c in customers if (c.get('team', '매장') or '').strip() != '매장'])['candidates']:
         return dict(code=None, reason='비매장 거래처 확인 필요', candidates=[])
+    from .manual_aliases import token as leading
+    key = leading(note)
+    assigned = [c for c in stores if key in c.get('manual_names', ())
+                and source not in c.get('manual_origins',{}).get(key,())]
+    if len(assigned) == 1:
+        c = assigned[0]
+        return dict(code=c['code'],customer=c,candidates=[c['code']],reason='수동 지정 별칭')
     text = normalize(note)
     token = re.match(r'^(?:[가-힣]{3}\s*/\s*)?([가-힣a-z0-9]{3,})(?=\s|$)', text)
     if not token:
