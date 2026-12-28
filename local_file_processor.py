@@ -439,6 +439,15 @@ def generate_molding_flag_code(item_name: str) -> str:
     
     return code
 
+def frame_projection_code(code, item):
+    """Qualify only unqualified frame codes with a matching model number."""
+    model = re.search(r'프레임[^\d]*(\d+)', str(item))
+    projection = re.search(r'돌출\s*[:：]?\s*(\d+)(?![\d.])', str(item))
+    if model and projection and code.endswith('프레임' + model[1]):
+        return code + 'D' + projection[1]
+    return code
+
+
 def generate_molding_spec_code(item_name: str, spec: str, remarks: str) -> str:
     item_str = str(item_name).strip()
     spec_str = str(spec).strip()
@@ -568,7 +577,7 @@ def generate_product_code(color: str, item_name: str, spec: str, remarks: str, b
         
         if not spec_code: return ''
         
-        return brand_color_code + flag_model_code + spec_code
+        return frame_projection_code(brand_color_code + flag_model_code + spec_code, item_name)
         
     except Exception as e:
         print(f"코드 생성 오류: {e}")

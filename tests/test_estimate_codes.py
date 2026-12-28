@@ -125,3 +125,30 @@ def test_mac_blocks_unshortened_korean_fallback():
     from mac_orders import sheet_items
     with pytest.raises(ValueError, match='보완 품목코드'):
         sheet_items({'lines': [dict(final_code='Y194BSD175바스토퍼D10144', generated_name='스토퍼')]}, {}, set())
+
+
+def test_frame_projection_and_legacy_intake():
+    import pytest
+    from local_file_processor import generate_product_code, frame_projection_code
+    from orders.product_codes import resolve_codes
+    from mac_orders import sheet_items, compare_name
+    for size, prefix in [('210', ''), ('195', 'PVC')]:
+        old = 'Y169프레임' + size
+        item = prefix + '프레임몰딩' + size
+        for depth in ['', '10', '15', '20']:
+            model = item + (' 돌출 ' + depth if depth else '') + '(PS,PW)'
+            code = old + ('D' + depth if depth else '')
+            assert generate_product_code('영림169 PS130', model, '178*/', '', 'Y') == code
+            assert frame_projection_code(code, model) == code
+            assert erp_code_length(code) <= 20
+        line = dict(item=item+'돌출10(PS,PW)', generated_name=item+'돌출10', generated_code=old,
+                    quantity='3', preview_unit_price=11300)
+        order, = resolve_codes([dict(lines=[line])], [])
+        assert order['lines'][0]['final_code'] == old+'D10'
+        known = {old: {compare_name(line['generated_name']), '다른규격'}}
+        assert sheet_items(order, known, set())[0][0] == old+'D10'
+        assert line['generated_code'] == old
+        with pytest.raises(ValueError):
+            sheet_items(order, {}, set())
+        with pytest.raises(ValueError):
+            sheet_items(order, dict(known, **{old+'D10': {'다른규격'}}), set())

@@ -6,7 +6,7 @@ import json
 import re
 
 from google_sheet_hub import erp_code_length, shorten_estimate_code
-from local_file_processor import generate_brand_color_code, generate_product_code
+from local_file_processor import frame_projection_code, generate_brand_color_code, generate_product_code
 
 
 def normalized(name):
@@ -65,7 +65,7 @@ def resolve_codes(quotes, catalog):
         original = str(line.get('generated_code') or '').strip()
         name = str(line.get('generated_name') or '').strip()
         if original:
-            result['final_code'] = shorten_estimate_code(original)
+            result['final_code'] = shorten_estimate_code(frame_projection_code(original, line.get('item', '')))
             if not result['final_code']:
                 result['product_reason'] = '기존 코드 축약 확인 필요'
             return result
