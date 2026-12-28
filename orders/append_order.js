@@ -1,6 +1,7 @@
 // Only edit the voucher selected by the worker's daily customer lookup.
 const {space, page: label, slip, customer, lines} = process.env;
-const match = /^(\d{4})(\d{2})(\d{2})-(\d+)$/.exec(slip);
+const fresh = slip === "";
+const match = /^(\d{4})(\d{2})(\d{2})-(\d+)$/.exec(fresh ? lines[0].IO_DATE+"-0" : slip);
 if (!match || !lines.length) throw Error("추가 전표 정보 확인 필요");
 const date = match.slice(1,4).join("/");
 const voucher = date + " -" + match[4];
@@ -17,7 +18,7 @@ async function openVoucher() {
     if (rows.length!==1) throw Error("주문번호 재확인 필요");
     const cells=[...rows[0].cells].map(c=>c.innerText.trim().replace(/\s+/g,""));
     if (!cells.includes(customer.replace(/\s+/g,"")) || !cells.includes("매장") ||
-        !cells.includes("본사창고(안양)")) throw Error("전표 거래처·팀·창고 불일치");
+        !cells.includes("본사창고(안양)")) throw Error("YR_BUSINESS 전표 거래처·팀·창고 불일치");
   },{voucher,customer});
   await page.click(link);
   await page.waitForSelector('input[data-cid="emp_cd"][readonly]');
@@ -26,7 +27,7 @@ async function openVoucher() {
       return [...document.querySelectorAll('input[data-cid="'+cid+'"]')].filter(e=>e.offsetWidth).map(e=>e.value.trim());
     }
     if (values("cust").join("|") !== [code,customer].join("|") || values("emp_cd").join("|") !== "002|김은선") {
-      throw Error("거래처 코드·전표 최초담당자 확인 필요");
+      throw Error("YR_BUSINESS 거래처 코드·전표 최초담당자 확인 필요");
     }
     const tables = [...document.querySelectorAll("table")].filter(t=>t.offsetWidth &&
       [...t.rows].some(r=>r.querySelector('td[data-columnid="prod_cd"]')?.innerText.trim()));
@@ -67,8 +68,49 @@ function verifyRows(rows, original) {
   }
 }
 
-await openVoucher();
+async function newVoucher(){
+  const input=id=>'input[data-cid="'+id+'"][data-index="0"]';
+  await page.waitForSelector(input("cust"));
+  const expected=lines[0];
+  const header=async()=>page.evaluate(()=>{
+    const values=id=>[...document.querySelectorAll('input[data-cid="'+id+'"]')].filter(e=>e.offsetWidth).map(e=>e.value.trim());
+    const dates=[...document.querySelectorAll('input[data-cid="basic_date"]')].filter(e=>e.offsetWidth);
+    if(dates.length!==1)throw Error("YR_BUSINESS date");
+    const d=dates[0];
+    const parts=d.parentElement.parentElement.parentElement.innerText.match(/\d+/g);
+    return {date:parts[0]+parts[1].padStart(2,"0")+d.value.padStart(2,"0"),
+      cust:values("cust"),emp_cd:values("emp_cd"),wh_cd:values("wh_cd"),team:values("ADD_TXT_04_T"),
+      template:document.body.innerText.includes("대산 주문기본 (VAT별도)")};
+  });
+  const initial=await header();
+  if(!initial.template || initial.cust.some(Boolean) || initial.date!==expected.IO_DATE)throw Error("YR_BUSINESS form");
+  for(const [id,val] of [["cust",expected.CUST],["wh_cd","100"],["emp_cd","002"]]){
+    if((await header())[id][0]!==val){
+      await page.fill(input(id),val);
+      await page.press(input(id),"Enter");
+      await page.waitForFunction(({id,val})=>{
+        const pair=[...document.querySelectorAll('input[data-cid="'+id+'"]')].filter(e=>e.offsetWidth);
+        return pair.length===2&&pair[0].value===val&&pair[1].value.trim();
+      },{id,val},{timeout:8500});
+    }
+  }
+  async function validate(){
+    const h=await header();
+    if(!h.template||h.date!==expected.IO_DATE||h.cust.join("|")!==expected.CUST+"|"+customer||
+        h.wh_cd.join("|").replace(/\s/g,"")!=="100|본사창고(안양)"||!["매장","(00001)매장"].includes(h.team.join(""))||
+        h.emp_cd.join("|")!=="002|김은선")throw Error("YR_BUSINESS header");
+  }
+  await validate();
+  await page.evaluate(()=>{
+    const tables=new Set([...document.querySelectorAll('td[data-columnid="prod_cd"]')].filter(c=>c.offsetWidth).map(c=>c.closest("table")));
+    if(tables.size!==1)throw Error("grid");
+    [...tables][0].setAttribute("data-yr-append-grid","1");
+  });
+  return validate;
+}
+const validate = fresh ? await newVoucher() : await openVoucher();
 const original = await contents();
+if(fresh && original.length)throw Error("YR_BUSINESS draft");
 for (const b of lines) {
   if (b.CUST!==lines[0].CUST || b.IO_DATE!==date.replace(/\//g,"")) throw Error("일자·거래처 불일치");
   const key = await page.evaluate(selector=>{
@@ -91,7 +133,10 @@ for (const b of lines) {
   await fillCell(key,"price",b.PRICE);
 }
 verifyRows(await contents(), original);
+if(fresh)await validate();
+console.log("YR_STAGE=save");
 await page.click('role:button[name="저장(F8)"]');
+if(!fresh){
 await page.waitForFunction(()=>![...document.querySelectorAll('input[data-cid="emp_cd"][readonly]')].some(e=>e.offsetWidth));
 await openVoucher();
 try {
@@ -99,3 +144,5 @@ try {
 } finally {
   await page.click('role:button[name="닫기"]');
 }
+
+} else { await page.waitForTimeout(1500); }

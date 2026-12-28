@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 
+from orders import recovery
+from orders.recovery import RetryLater, NeedsReview, TRANSIENT, read_again
 from orders.source_rows import load_portions, split_orders
 from orders.journal import record, preserve
 from orders.mac_schedule import SEOUL, open_now
@@ -40,7 +42,7 @@ def sheets():
                               params={'valueRenderOption': 'UNFORMATTED_VALUE'})
         response.raise_for_status()
         return response.json().get('values', [])
-    return read
+    return lambda rng: read_again(lambda: read(rng), '구글 시트 조회 지연')
 
 
 def compare_name(value):
@@ -49,6 +51,7 @@ def compare_name(value):
 
 def sheet_items(order, known, review):
     from google_sheet_hub import erp_code_length, shorten_estimate_code
+    from local_file_processor import frame_projection_code
     lines = []
     for line in order['lines']:
         original = str(line.get('generated_code', '')).strip()
@@ -63,6 +66,16 @@ def sheet_items(order, known, review):
                 raise ValueError('보완 품목코드 확인 필요')
             if known.get(code) and known[code] != {compare_name(product_name)}:
                 raise ValueError('보완 품목코드 시트 충돌')
+        elif frame_projection_code(original, line.get('item', '')) != original:
+            # Older intake retains its signed code. Require evidence for the exact source
+            # name and reject any conflict under the newly qualified ERP code.
+            qualified = shorten_estimate_code(frame_projection_code(original, line['item']))
+            name = compare_name(product_name)
+            if (not qualified or not name or qualified in review
+                    or name not in known.get(code, set())
+                    or known.get(qualified, {name}) != {name}):
+                raise ValueError('돌출 규격 품목코드·품명 확인 필요')
+            code = qualified
         elif not product_name or original in review or known.get(code) != {compare_name(product_name)}:
             raise ValueError('최종 품목코드·품명 확인 필요')
         qty = Decimal(str(line['quantity']).replace(',', ''))
@@ -75,6 +88,10 @@ def sheet_items(order, known, review):
 def wait_api():
     import erp_api
     time.sleep(max(0,11-time.time()+erp_api.load_state().get('last_save_at',0)))
+
+
+def browser_selected(db):
+    return bool(db.execute("select 1 from sqlite_temp_master where name='browser_selected'").fetchone())
 
 
 def ensure_products(db, lines, required=(), failures=None):
@@ -91,8 +108,24 @@ def ensure_products(db, lines, required=(), failures=None):
     for code, name, _, _ in lines:
         if compare_name(names.setdefault(code, name)) != compare_name(name):
             errors[code] = '동일 코드 품명 충돌'
-    wait_api()
-    products = api_lookup(list(names))
+    from orders import report_check as browser
+    # Keep this run on a single working transport after a failed API lookup.
+    # The next scheduled run creates a fresh connection and can try the API again.
+    use_web = browser_selected(db)
+    try:
+        if use_web:
+            products = read_again(lambda: browser.lookup(list(names)), 'ERP 품목 조회 지연')
+        else:
+            wait_api()
+            products = api_lookup(list(names))
+    except (SystemExit, RuntimeError, *TRANSIENT) as exc:
+        if isinstance(exc,SystemExit) and exc.code != 2 and not str(exc).startswith(('이전 로그인 실패','로그인은 10분','저장은 10초')):
+            raise NeedsReview('ERP API 설정 확인 필요') from exc
+        if isinstance(exc, RuntimeError) and 'API 실패' not in str(exc):
+            raise
+        db.execute('create temp table if not exists browser_selected(flag)')
+        use_web = True
+        products = read_again(lambda: browser.lookup(list(names)), 'ERP 품목 조회 지연')
     missing = {}
     for code, name in names.items():
         if code in products or code in errors:
@@ -100,20 +133,40 @@ def ensure_products(db, lines, required=(), failures=None):
         if code in required:
             errors[code] = 'ERP 기존 품목 재조회 필요'
         elif db.execute('select 1 from item_attempts where code=?', (code,)).fetchone():
-            errors[code] = '신규 품목 저장 여부 확인 필요'
+            raise RetryLater('신규 품목 저장 결과 재조회')
         else:
             missing[code] = name
     if missing:
-        wait_api()
+        if not use_web:
+            wait_api()
         if not open_now():
-            raise ValueError('다음 운영시간 대기')
+            raise RetryLater('다음 운영시간 대기')
         with db:
             db.executemany('insert into item_attempts values (?)', [(code,) for code in missing])
-        erp_api.send_one('item', {'ProductList': [
-            {'BulkDatas': {'PROD_CD': code, 'PROD_DES': name}} for code, name in missing.items()
-        ]})
-        wait_api()
-        products.update(api_lookup(list(missing)))
+        try:
+            if use_web:
+                browser.create_items(missing)
+            else:
+                erp_api.send_one('item', {'ProductList': [
+                    {'BulkDatas': {'PROD_CD': code, 'PROD_DES': name}} for code, name in missing.items()
+                ]})
+        except recovery.BeforeSave:
+            with db:
+                db.executemany('delete from item_attempts where code=?', [(c,) for c in missing])
+            raise
+        except SystemExit as exc:
+            with db:
+                db.executemany('delete from item_attempts where code=?', [(c,) for c in missing])
+            raise RetryLater('ERP 품목 등록 연결 재시도') from exc
+        except TRANSIENT:
+            # Never issue another write on an ambiguous outcome.
+            use_web = True
+        if not use_web:
+            wait_api()
+        lookup = browser.lookup if use_web else api_lookup
+        products.update(read_again(lambda: lookup(list(missing)), '신규 품목 저장 결과 재조회'))
+        if missing.keys() - products.keys():
+            raise RetryLater('신규 품목 저장 결과 재조회')
     result = []
     for code, name, qty, price in lines:
         if code in errors:
@@ -148,11 +201,65 @@ def validated_lines(order, known, review, held):
 
 
 def report(mode, target, arg):
-    subprocess.run([str(REPORT_PY), str(REPORT), mode, str(target), str(arg)], check=True, timeout=360)
+    from orders.report_check import run, screen
+    for attempt in range(3):
+        try:
+            if mode == 'report':
+                start,end = arg.split('/')
+                run('erp_screen.js',dict(YR_MODE=mode,YR_OUTPUT=str(target),YR_START=start,YR_END=end,
+                                         YR_RECOVER=attempt==1,YR_REPORT_RETRY=attempt>0))
+            else:
+                page = screen('verify', attempt==1)
+                run('set_ai_status.js',dict(ECOUNT_SPACE=str(page['space']), ECOUNT_PAGE=page['page'],
+                                             ECOUNT_NEW_VOUCHER=target,ECOUNT_CUSTOMER=arg))
+            return
+        except TRANSIENT as exc:
+            if attempt==2:
+                raise RetryLater('ERP 주문현황 조회 지연' if mode=='report' else 'ERP 진행상태 재조회') from exc
+            time.sleep(2)
+
+
+def report_rows(start, end):
+    from openpyxl import load_workbook
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)/'orders.xlsx'
+        report('report', path, f'{start}/{end}')
+        book = load_workbook(path, read_only=True, data_only=True)
+        try:
+            ws = book.active
+            title = str(ws['A1'].value)
+            if any(d.strftime('%Y/%m/%d') not in title for d in (start,end)):
+                raise RetryLater('주문 조회기간 재설정')
+            rows = ws.values
+            if not any(len(r)>=8 and r[2:5] == ('품목코드','품목명(규격)','수량') and r[7]=='거래처명' for r in rows):
+                raise NeedsReview('주문현황 양식 확인 필요')
+            data = list(rows)
+        finally:
+            book.close()
+    if len(data) >= 5000:
+        if start == end:
+            raise NeedsReview('하루 주문현황 5천 행 한도 확인 필요')
+        mid = start + (end-start)//2
+        return report_rows(start,mid) + report_rows(mid+timedelta(days=1),end)
+    return data
+
+
+def reconcile_order(db,key):
+    saved = recovery.pending(db,key)
+    if not saved:
+        raise NeedsReview('이전 저장 기록 대조 필요')
+    baseline,target,payload,customer = saved
+    payload = json.loads(payload)
+    day = payload['SaleOrderList'][0]['BulkDatas']['IO_DATE']
+    when = datetime.strptime(day,'%Y%m%d').date()
+    rows = recovery.customer_rows(report_rows(when,when), customer,day)
+    slip = recovery.reconcile(json.loads(baseline),rows,target,payload)
+    with db:
+        db.execute("update attempts set status='Ai확인대기',slip=? where id=?",(slip,key))
+    return slip
 
 
 def duplicate_check(quote, items, today, managed_slips=()):
-    from openpyxl import load_workbook
     codes = {x[0] for x in items}
     names = {compare_name(x[1]) for x in items}
     # Cover the intake month and future-dated orders through the end of this month.
@@ -162,30 +269,15 @@ def duplicate_check(quote, items, today, managed_slips=()):
     start = min(first.replace(day=1), first - timedelta(days=6))
     next_month = (today.replace(day=28) + timedelta(days=4)).replace(day=1)
     end = max(next_month - timedelta(days=1), today + timedelta(days=6))
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / 'orders.xlsx'
-        # Retrying a report download is safe even when the browser lost its session.
-        try:
-            report('report', path, f'{start}/{end}')
-        except subprocess.CalledProcessError:
-            path = Path(tmp) / 'orders-retry.xlsx'
-            try:
-                report('report', path, f'{start}/{end}')
-            except subprocess.SubprocessError as exc:
-                raise ValueError('ERP 주문현황 조회 실패 · 다음 실행에서 재조회') from exc
-        book = load_workbook(path, read_only=True, data_only=True)
-        try:
-            ws = book.active
-            title = str(ws['A1'].value)
-            if any(d.strftime('%Y/%m/%d') not in title for d in
-                   (start, end)):
-                raise ValueError('주문 조회기간 확인 필요')
-            rows = ws.values
-            if not any(r[2:5] == ('품목코드','품목명(규격)','수량') and r[7] == '거래처명' for r in rows):
-                raise ValueError('주문현황 양식 확인 필요')
-            return daily_target(rows, quote, today, codes, names, managed_slips)
-        finally:
-            book.close()
+    # The monthly workbook can hit the 5,000-row export cap. Avoid the
+    # expensive truncated request but retain the same date coverage.
+    rows = []
+    while start <= end:
+        stop = min(end, start + timedelta(days=15))
+        rows.extend(report_rows(start,stop))
+        start = stop + timedelta(days=1)
+    quote['_baseline'] = recovery.customer_rows(rows,quote['_customer'],today.strftime('%Y%m%d'))
+    return daily_target(rows,quote,today,codes,names,managed_slips)
 
 
 def daily_target(rows, quote, today, codes, names, managed_slips):
@@ -211,7 +303,7 @@ def daily_target(rows, quote, today, codes, names, managed_slips):
             if quote['estimate_number'] in str(row[8:]) or row[2] in codes or compare_name(row[3]) in names:
                 raise ValueError(f'기존 주문 후보 {row[0]}')
     if set(managed_slips) - seen:
-        raise ValueError('당일 저장 전표 ERP 재조회 필요')
+        raise recovery.StaleReport('당일 저장 전표 ERP 재조회 필요')
     if len(candidates) > 1:
         raise ValueError('당일 동일 거래처 전표 복수 · 병합 대상 확인 필요')
     return next(iter(candidates), None)
@@ -237,12 +329,30 @@ def submit(db, key, version, payload):
     # Persist before sending: even a lost response must not cause a second submission.
     with db:
         db.execute('insert into attempts values (?,?,?,?)', (key, version, '저장확인필요',''))
+    def web_order():
+        saved = recovery.pending(db,key)
+        if not saved:
+            raise NeedsReview('전송 전 대조 기록 확인 필요')
+        from orders.report_check import create_order
+        create_order(saved[3], [x['BulkDatas'] for x in payload['SaleOrderList']])
+        return reconcile_order(db,key)
+
+    if browser_selected(db):
+        return web_order()
     erp_api.ENDPOINTS['order'] = 'SaleOrder/SaveSaleOrder'
-    http, response = erp_api.send_one('order', payload)
-    data = response.get('Data') or {}
+    try:
+        http, response = erp_api.send_one('order', payload)
+    except SystemExit as exc:
+        if exc.code != 2 and not str(exc).startswith(('이전 로그인 실패','로그인은 10분','저장은 10초')):
+            raise recovery.BeforeSave('ERP API 설정 확인 필요') from exc
+        # The API client exits during preflight/login, before posting the order.
+        return web_order()
+    data = response.get('Data') if isinstance(response,dict) else None
+    if not isinstance(data,dict):
+        raise RetryLater('ERP 저장 응답 재대조')
     slips = data.get('SlipNos') or []
     if http != 200 or data.get('FailCnt') != 0 or data.get('SuccessCnt') != len(payload['SaleOrderList']) or len(slips) != 1:
-        raise ValueError('ERP 응답 확인 필요')
+        raise RetryLater('ERP 저장 응답 재대조')
     with db:
         db.execute('update attempts set status=?, slip=? where id=?', ('Ai확인대기',slips[0],key))
     return slips[0]
@@ -264,7 +374,10 @@ def run(check=False, *, sync_stores=False):
         return {'status':'휴무 또는 운영시간 외'}
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (STATE/'worker.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {'status':'이전 주문 작업 실행 중'}
         def observe(key, stage, data=None):
             if not check:
                 record(STATE,key,stage,data)
@@ -299,7 +412,7 @@ def run(check=False, *, sync_stores=False):
         from orders.review import decisions, partition
         reviews = decisions(db)
         results = []
-        known = None
+        known = review = None
         for q in quotes:
             num = q.get('estimate_number','')
             if num in CLOSED_ESTIMATES:
@@ -326,6 +439,10 @@ def run(check=False, *, sync_stores=False):
                 try:
                     if old:
                         status, slip = old
+                        if status == '저장확인필요' and not check:
+                            observe(key,'전표 저장 결과 재조회')
+                            slip = reconcile_order(db,key)
+                            status = 'Ai확인대기'
                         if status == 'Ai확인대기' and not check:
                             report('verify',slip,cust['name'])
                             with db: db.execute("update attempts set status='완료' where id=?", (key,))
@@ -338,7 +455,7 @@ def run(check=False, *, sync_stores=False):
                     if cust.get('team', '').strip() != '매장':
                         results.append([key, '보류', '매장 담당팀 확인 필요'])
                         continue
-                    if known is None:
+                    if review is None:
                         known = defaultdict(set)
                         for r in read('Sheet1!O5:P'):
                             if len(r)==2: known[str(r[0])].add(compare_name(r[1]))
@@ -355,12 +472,13 @@ def run(check=False, *, sync_stores=False):
                     today = datetime.now(SEOUL).date()
                     observe(key,'중복 대조')
                     day = today.strftime('%Y%m%d')
-                    unresolved = db.execute("select 1 from daily_intents i join attempts a using(id) where i.day=? and i.customer=? and a.status='저장확인필요'",(day,cust['code'])).fetchone()
+                    unresolved = db.execute("select 1 from daily_intents i join attempts a using(id) where i.customer=? and a.status in ('저장확인필요','Ai확인대기')",(cust['code'],)).fetchone()
                     if unresolved:
-                        raise ValueError('당일 거래처 전표 저장 여부 확인 필요')
+                        raise RetryLater('선행 전표 저장 결과 재조회')
                     managed = {slip for oid,slip in db.execute('select id,slip from attempts where slip like ?', (day+'-%',))
                                if oid.split('|')[-1].split('~')[0].removeprefix('품목보류-') == cust['code']}
-                    target = duplicate_check(dict(q,_customer=cust['name']),items,today,managed)
+                    context = dict(q,_customer=cust['name'])
+                    target = duplicate_check(context,items,today,managed)
                     required = {line['final_code'] for line in lines if line.get('catalog_name')}
                     failures = {}
                     verified = ensure_products(db, items, required, failures)
@@ -380,6 +498,7 @@ def run(check=False, *, sync_stores=False):
                     if not open_now():
                         results.append([key,'다음 운영시간 대기']); continue
                     payload = body(q,order,items,today)
+                    recovery.remember(db,key,context.get('_baseline',{}),target,payload,cust['name'])
                     observe(key,'ERP 전송',payload)
                     with db:
                         db.execute('insert or ignore into source_portions values(?,?,?,?,?)',
@@ -395,8 +514,13 @@ def run(check=False, *, sync_stores=False):
                     with db: db.execute("update attempts set status='완료' where id=?", (key,))
                     observe(key,'완료',{'slip':slip})
                     results.append([key,'완료',slip])
-                except (ValueError, InvalidOperation, RuntimeError, subprocess.SubprocessError, SystemExit) as exc:
-                    results.append([key,'확인필요',str(exc)[:180]])
+                except (ValueError, InvalidOperation, RuntimeError, SystemExit, *TRANSIENT) as exc:
+                    if isinstance(exc, recovery.BeforeSave):
+                        with db:
+                            db.execute("delete from attempts where id=? and status='저장확인필요'", (key,))
+                    state, reason = recovery.classify(exc)
+                    observe(key,state,{'reason':reason})
+                    results.append([key,state,reason])
                 finally:
                     if held:
                         token = '품목보류-' + cust['code']
@@ -418,6 +542,11 @@ if __name__ == '__main__':
     checking = parser.parse_args().check
     try:
         print(json.dumps(run(checking, sync_stores=True), ensure_ascii=False))
+    except TRANSIENT:
+        if not checking:
+            record(STATE,'@worker','자동 재시도')
+        else:
+            raise
     except Exception as exc:
         if not checking:
             record(STATE,'@worker','실행 오류',{'type':type(exc).__name__})
